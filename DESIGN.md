@@ -1,63 +1,120 @@
-# blood-web: design spike
+# Artery: design
 
-A web framework for Cloudflare Workers written in [Blood](https://blood-lang.org/)
-(pre-alpha, toolchain v0.0.19), modelled on cgull. "blood-web" is a codename. This spike
-tested the two risky parts: **compile-time HTML templates via a package-defined derive**,
-and **running Blood as a Worker** (wasm + JS shim + JSPI) with proper Blood types.
+Artery is a web framework for Cloudflare Workers written in [Blood](https://blood-lang.org/)
+(pre-alpha, toolchain v0.0.19), modelled on cgull. An app is a Blood service whose
+operations are routes, a layer that implements them, and compile-time HTML templates.
+What a Worker reaches (KV, D1, R2, outgoing fetch, variables) is a Blood service too, with a
+host-backed `.Live` layer on the Worker and an in-memory layer for native tests.
 
-Both work. Everything below was built and run on homelab2 on 2026-12-22. Nothing was deployed.
+Status (2026-12-22): local only (`~/bot/artery`, git, no remote). Everything below was built
+and run on homelab2, and a throwaway copy was measured on Cloudflare and then deleted.
 
-## What was proven
+## What works
 
-| Claim | Status | Evidence |
+| | Status | Where |
 |---|---|---|
-| A package can define `@derive(web.Template)` that reads a template string from a struct attribute | ✅ | `web/template.blood` |
-| The agreed spelling `@web.html("""...""")` works | ✅ | via an attribute-owner trait (below) |
-| The template is parsed at compile time; unknown fields and unsafe holes are compile errors with useful messages | ✅ | `web/refusals/` (10 fixtures, `check.sh`) |
-| Context-aware escaping: text vs attribute vs URL (whole / part), event handlers and `style` refused | ✅ | `web/template_scan_tests.blood`, `web/template_tests.blood` |
-| Loops, conditionals with `{:else}`, dotted paths, nested template components, `SafeHtml` | ✅ | `web/template_tests.blood` (exact output bytes) |
-| Escaping builder with trailing-closure nesting, `h.article(class: "note") { h => ... }` | ✅ | `web/html.blood`, `web/html_tests.blood` |
-| Blood → `wasm32-unknown-unknown` cdylib with host imports, called from JS | ✅ | `web_host/`, `examples/notes/worker/` |
-| JSPI suspends across Blood frames (Node 24, and workerd) | ✅ | 20 recursive Blood frames in a scratch test; KV calls in workerd |
-| Typed Request / Response / Headers / URL / params / vars / KV | ✅ | `web/http.blood`, `web/bindings.blood` |
-| Handlers unit-testable natively with `provide { web.Kv.Memory, web.Vars.Memory }` | ✅ | `examples/notes/notes_tests.blood` |
-| Worker runs under local workerd: GET / (template + KV read/write), GET /hello/{name}, POST, 404, HEAD, trap → 500 | ✅ | `js/dev.mjs` (Miniflare 5) |
-| D1, R2, outgoing fetch | ❌ not attempted | same pattern as KV; see next steps |
-| Production numbers | ❌ | not deployed, as asked |
+| `@derive(web.Template)` + `@web.html("""...""")`: compile-time templates, context escaping, compile errors | ✅ | `web/template.blood`, `web/template_scan.blood` |
+| Escaping HTML builder with trailing closures | ✅ | `web/html.blood` |
+| `@derive(web.Routes)` on a service: typed path params, 404/405 + `Allow`, HEAD, `web.Fail` errors | ✅ | `web/routes.blood`, `web/router.blood` |
+| Bindings as services: `web.Kv`, `web.D1`, `web.R2`, `web.Fetch`, `web.Vars` | ✅ | `web/bindings.blood`, `web/d1.blood`, `web/r2.blood`, `web/fetch.blood` |
+| Test layers for every binding, bundled as `web.Testing` | ✅ | same files |
+| Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `web_host/host.blood`, `js/shim.mjs` |
+| CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
+| Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
+| Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
+| 32 native tests, 15 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
-## Setup
+## An app
 
-```sh
-# toolchain: ~/.blood (installed with tools/install/install.sh); Clang 16+ needed,
-# homelab2 uses ~/.local/opt/llvm-20.1.8 (no sudo)
-export PATH=$HOME/.blood/bin:$HOME/.local/opt/llvm-20.1.8/bin:$HOME/.volta/bin:$PATH
+`artery new hello` writes this (`app/app.blood`, trimmed):
 
-blood test                                   # 21 tests, native (3.5 s clean)
-sh web/refusals/check.sh                     # compile-fail tests (~24 s)
-blood build notes_worker --target wasm32-unknown-unknown --emit cdylib -o build/notes.wasm
-npm install                                  # miniflare (local workerd)
-node js/dev.mjs build/notes.wasm 8411        # serve it; --js serves the JS twin instead
-node js/bench.mjs http://127.0.0.1:8411 300  # sequential latency
-node js/cpu.mjs build/notes.wasm             # in-process CPU per request
+```blood
+namespace hello
+
+@derive(web.Template)
+@web.html("""
+    <main><h1>Hello, {name}!</h1><p><a href="/">Back</a></p></main>
+    """)
+pub struct HelloPage {
+    name: str
+}
+
+@derive(web.Routes)
+pub service hello.App {
+    @web.get("/")
+    fn home() -> web.Response
+
+    @web.get("/hello/{name}")
+    fn hello(name: str) -> web.Response
+
+    @web.get("/api/add/{a}/{b}")
+    fn add(a: i64, b: i64) -> web.Response
+}
+
+pub layer hello.App.Live: hello.App needs { web.Vars } {
+    fn home() -> web.Response { .. web.Vars.get("GREETING") .. }
+    fn hello(name: str) -> web.Response {
+        page("Hello", web.render(HelloPage { name: name.clone() }))
+    }
+    fn add(a: i64, b: i64) -> web.Response {
+        web.Response.json(200, "{\"sum\":${a + b}}")
+    }
+}
 ```
 
-Layout:
+and its tests (`app/app_tests.blood`) route the real app natively, with every binding in memory:
 
+```blood
+test "typed parameters, 404 and 405" {
+    provide { web.Testing, hello.App.Live } {
+        assert get("/api/add/2/-5").text_body() == "{\"sum\":-3}"
+        assert get("/api/add/2/x").status == 404     // b is an i64
+        assert get("/nope").status == 404
+        assert hello.App.handle(web.Request.of("POST", "/")).status == 405
+    }
+}
 ```
-web/                 the framework (pure Blood, native-testable)
-  html.blood         Html builder, SafeHtml, escaping, URL checks
-  template_scan.blood  template language + HTML context scanner (runs at compile time AND in tests)
-  template.blood     trait web.Template, the @web.html attribute, the deriver
-  http.blood         Headers, Request, Response, Params, routing
-  bindings.blood     services web.Kv, web.Vars (+ .Memory layers for tests)
-  wire.blood         the request byte format the shim writes
-  refusals/          compile-fail fixtures + check.sh
-web_host/            the Worker side: extern service (env.bw_* imports) + .Live layers
-examples/notes/      an app: handler + native tests
-examples/notes/worker/  the wasm entry (@export), its own package (see open problems)
-js/shim.mjs          JS host: instance pool, imports, JSPI, request/response marshalling
-js/dev.mjs, bench.mjs, cpu.mjs, twin.mjs   local workerd runner, benches, JS twin
-```
+
+## Routing
+
+`@derive(web.Routes)` on a service writes one function,
+`fn {T}.handle(req: web.Request) -> web.Response needs { {T} }`. Because the routes are a
+service's operations, a route's implementation can `needs { .. }` anything (on its layer), which
+a table of function pointers could not (`fn(..) needs { S }` is not a type in Blood).
+
+- **Attributes:** `@web.get`, `@web.post`, `@web.put`, `@web.patch`, `@web.delete`, each with
+  the path: `@web.get("/notes/{id}")` or `@web.get(path: "/notes/{id}")`. They are plain
+  marker traits (`pub trait get {}`); the deriver reads them from each operation's attributes.
+- **Paths:** literal segments, `{name}` for one segment (percent-decoded), and a final
+  `{*name}` for the rest of the path.
+- **Parameters, by type:** `str`, `u64`, `i64` come from the path segment of the same name;
+  `web.Request` is the request. A typed segment that doesn't parse (`/notes/abc` for
+  `id: u64`) doesn't match, so it falls through to later routes and then 404.
+- **Results:** `web.Response` as is; `web.SafeHtml` or any template (a `web.Template` type) as a
+  200 HTML page; `str` as 200 text.
+- **Failures:** an operation may declare one failure type that implements `web.Fail`
+  (`fn response(e: Self) -> web.Response`); the dispatcher catches it and answers with that.
+  `web.BindingError` (what every binding fails with) is a 500 whose reason goes to the Worker
+  log (`web.Response.log`, written with `console.error`), not to the client.
+- **Order and misses:** routes are tried in declaration order: method (HEAD runs GET routes; the
+  shim drops the body), path, typed guards. No match is a 404, or a 405 with `Allow` when the
+  path exists under other methods (`web.unmatched`, from a `METHOD /pattern` table the derive
+  writes as a string).
+- **Compile errors** (fixtures in `tests/refusals/route_*.blood`), for example:
+  - `` `note`'s path "/notes/{id}" has {id}, but `note` has no parameter `id` ``
+  - `` `hello`'s parameter `who` is not in its path "/hello/{name}" (write {who} in the path, or take web.Request) ``
+  - `` `home` needs a route attribute: @web.get("/path"), @web.post, @web.put, @web.patch or @web.delete ``
+  - `` `page`'s parameter `n` is a type routes cannot fill: use str, u64 or i64 for a path segment, or web.Request ``
+  - `` `files`'s path "/f/{*rest}/x": {*rest} (the rest of the path) goes last ``
+
+What the derive writes is deliberately small: per route, `if web.route_hit(req, M, P) { let
+route_p = web.route_params(req, P); if <typed guards> { return <op call, converted> } }`, then
+`web.unmatched(req, table)`. The matching, parsing and 404/405 logic are ordinary functions in
+`web/router.blood`, tested directly.
+
+Limits: one failure type per operation (catching several needs a destructuring arm per type,
+as pkg/http does; not written yet); no query-string or form parameters by attribute (read them
+from `web.Request`); no route prefixes or mounting; no reverse URL builders.
 
 ## Templates
 
@@ -78,7 +135,7 @@ web.render(NotePage { title: "Fish & <chips>", tags: ["a"], draft: true }).into_
 // <article class="note"><h1>Fish &amp; &lt;chips&gt;</h1><span class="tag">a</span><em>draft</em></article>
 ```
 
-That is the spec'd example, unchanged, and the test asserts the exact bytes.
+The test (`web/template_tests.blood`) asserts the exact bytes.
 
 Language:
 
@@ -131,10 +188,10 @@ pub struct TagLink { slug: str, label: str }
 pub struct Page { header: Header, links: Vec<TagLink>, body: web.SafeHtml }
 ```
 
-A compile error reads like this (from `blood check`):
+A compile error reads like this (from `blood check`; fixtures in `tests/refusals/`):
 
 ```
-[expand] rejected derive_attr: @web.html template, line 1, col 5: `titel` is not a field of BadField (its fields: title, tags) (Template_for_BadField) (in web/unknown_field.blood:4:1)
+[expand] rejected derive_attr: @web.html template, line 1, col 5: `titel` is not a field of BadField (its fields: title, tags) (Template_for_BadField) (in tests/refusals/unknown_field.blood:4:1)
   hint: from `@derive` on `web.refusals.BadField`
 ```
 
@@ -189,185 +246,175 @@ take none (`h.h1 { h => ... }`). Closures are second-class in Blood (call argume
 which is exactly what a nesting builder needs. Escaping mirrors pkg/http's `HtmlBuf` (copied,
 not depended on: pkg/http brings net/tls capabilities and wasm support is unknown).
 
-## Talking to the Worker
+## Bindings
 
-### Shape
+Every binding is a service a layer names in `needs`, with a `.Live` layer (in `web_host`, over
+the shim's JSPI imports) and a test layer (in `web`). The binding name is the Worker env name.
 
-Like cgull, a Worker is a wasm module plus a JS shim, but the contract isn't CGI: the module
-exports one function and imports a handful of host calls.
+| Service | Operations | Test layer |
+|---|---|---|
+| `web.Kv` | `get(binding, key) -> Option<str>`, `put`, `delete` | `web.Kv.Memory` |
+| `web.D1` | `query(binding, sql, params: Vec<web.Value>) -> Vec<web.Row>`, `run(..) -> web.D1Run { changes, last_row_id }` | `web.D1.Fake` + `web.D1Control.answer(sql, rows)` / `.log()` |
+| `web.R2` | `get(binding, key) -> Option<web.Object>`, `put(binding, key, body: [u8], content_type)`, `delete` | `web.R2.Memory` |
+| `web.Fetch` | `send(web.Request) -> web.Response` (and `web.fetch_url(url)`) | `web.Fetch.Fake` + `web.FetchControl.reply(url, res)` / `.sent()` |
+| `web.Vars` | `get(name) -> Option<str>` | `web.Vars.Memory` + `web.VarsControl.set` |
+
+All fail with `web.BindingError { binding, reason }`. `web.Value` is `Null | Int | Real | Text |
+Blob`; `web.Row` has `.get(col)`, `.text(col)`, `.int(col)`, `.is_null(col)`.
+
+```blood
+fn d1(id: i64) -> web.Response fails { web.BindingError } {
+    let rows = web.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
+    if rows.len() == 0 { return web.Response.not_found() }
+    web.Response.json(200, "{\"name\":\"${rows[0].text("name")}\"}")
+}
+```
+
+`web.D1.Fake` is not a SQL engine: a test sets the rows a given statement answers and checks
+the log of what ran (`SELECT ... WHERE id = ? [3]`). Real SQL runs under `artery dev`.
+
+Bundles: `web.Testing` (every test layer) for tests, `web.host.Worker` (`web.host.Sys` and
+every `.Live` layer) for the module entry. A `provide` may list layers the body doesn't use.
+
+Wire formats (all little-endian, `web/wire.blood`, `web/d1.blood`, `web/fetch.blood`,
+`web/r2.blood`, mirrored in `js/shim.mjs`): the request as length-prefixed fields; D1 values
+as a tag byte and payload, rows as columns then values; a fetch response as status, header
+lines, body; an R2 object as content type then body. A call that produces bytes returns their
+length (-1 none, -2 error with the message pending) and `artery_take` copies them in.
+
+## Tooling
+
+`bin/artery.mjs`, a small Node CLI like cgull's:
+
+| Command | Does |
+|---|---|
+| `artery new <dir>` | copies `template/`: `app/` (package, routes + layer + templates, tests), `workspace.blood`, `cloudflare.config.ts`, `package.json` |
+| `artery build [--debug]` | `build/app.wasm`, `build/shim.mjs`, `build/worker.js` (the config's entrypoint) |
+| `artery test [args]` | `blood test <app package>`, natively |
+| `artery dev [args]` | build, then `cf dev` (local workerd with every binding simulated); rebuilds when `app/**/*.blood` changes, and on a compile error prints it and keeps serving the last good build |
+| `artery deploy [args]` | build, then `cf deploy` |
+
+How an app is put together:
+
+- `package.json` has `"artery": { "package": "hello", "app": "hello.App", "layer": "hello.App.Live" }`
+  and dev dependencies on `artery` (`file:` this checkout for now), `cf`, and `wrangler` (cf dev
+  needs a dev server installed in the project).
+- `.artery/web` and `.artery/web_host` are **copies** of the framework's packages, synced on
+  every command. Blood refuses symlinked package folders ("a package path is a real directory
+  inside the checkout") and a `.Path` dependency must be a workspace member, so a copy it is.
+- `.artery/worker` is generated: the `@export("artery_handle")` entry with
+  `provide { web.host.Worker, <layer> } { web.host.respond(<app>.handle(web.host.request(req))) }`,
+  in its own package because `--allow-undefined` (so the shim fills the imports) breaks native
+  test links when it sits in the app's package. So the per-app boilerplate is gone from the
+  app; the tool writes it.
+- Bindings and variables live in `cloudflare.config.ts`, read by cf for both dev and deploy.
+
+Clean timings for a new app: `artery test` 5.5 s, `artery build` 4 s, a rebuild under dev ~3 s.
+
+## The Worker side
 
 ```
-JS shim                                   Blood module (cdylib, wasm32-unknown-unknown)
--------                                   ----------------------------------------------
-encode Request -> bytes  --blood_alloc-->
-promising(bw_handle)(ptr, len)  -------->  bw_handle(req: [u8]) -> u32
-                                             provide { web.host.Sys, web.Kv.Live, web.Vars.Live }
-env.bw_kv_get   (Suspending) <-----------      web.Kv.get("NOTES", key)   // stack suspended
-env.bw_take                  <-----------      copies the value out
-env.bw_respond(status, headers, body) <--      web.host.respond(res)
+JS shim (js/shim.mjs)                     Blood module (wasm32-unknown-unknown cdylib)
+---------------------                     ----------------------------------------------
+encode Request -> bytes --blood_alloc-->
+promising(artery_handle)(ptr, len) ----->  artery_handle(req: [u8]) -> u32
+                                             provide { web.host.Worker, app.App.Live }
+env.artery_kv_get / _d1 / _fetch /  <----      web.Kv.get(..), web.D1.query(..), ..
+  _r2_* (WebAssembly.Suspending)               (the Blood stack is suspended meanwhile)
+env.artery_take                   <-----       copies the answer in
+env.artery_respond(status, headers, body) <-- web.host.respond(res)
 new Response(...)
 ```
 
-Imports (`web_host/host.blood`): `bw_kv_get/put/delete` (JSPI-suspending), `bw_var`,
-`bw_take`, `bw_pending`, `bw_respond`, `bw_log`. A call that produces bytes returns their
-length (-1 none, -2 error with the message pending) and `bw_take` copies them into a Blood
-buffer. The request crosses as length-prefixed fields (`web/wire.blood`).
+- **JSPI works with Blood's wasm**, locally (Node 24, workerd) and on Cloudflare, for every
+  binding call.
+- **Instances are pooled with no memory reset**: Blood frees what it allocates (memory flat
+  over 50,000 requests in the spike). 16 idle per isolate; an instance is dropped after a trap or
+  past 16 MB.
+- **Traps** (wasm `unreachable`): the shim answers 500, logs Blood's trap record
+  (`__blood_last_trap_ptr()`), and drops the instance. The next request is fine.
 
-### The API as it looks now
+## Toolchain
 
-```blood
-namespace notes
+Blood 0.0.19 in `~/.blood`, Clang 16+ (homelab2: `~/.local/opt/llvm-20.1.8`, found by the CLI),
+Node 24 via Volta. `export PATH=$HOME/.blood/bin:$HOME/.local/opt/llvm-20.1.8/bin:$HOME/.volta/bin:$PATH`.
 
-pub fn notes.handle(req: web.Request) -> web.Response needs { web.Kv, web.Vars } {
-    try { route(req)? } catch {
-        web.BindingError { binding, reason } => web.Response.text(500, "KV $binding: $reason\n"),
-    }
-}
+## Repo layout
 
-priv fn route(req: web.Request) -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
-    if req.route("GET", "/") is .Some(_) { return home()? }
-    if req.route("GET", "/hello/{name}") is .Some(p) {
-        return page("Hello", web.render(HelloPage { name: p.get("name") }))
-    }
-    if req.route("POST", "/notes") is .Some(_) { return add_note(req)? }
-    web.Response.not_found()
-}
-
-priv fn home() -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
-    let visits: u64 = (std.num.parse_u64(web.Kv.get("NOTES", "visits")? ?? "0") ?? 0) + 1
-    web.Kv.put("NOTES", "visits", "$visits")?
-    let greeting: str = web.Vars.get("GREETING") ?? "Notes"
-    ...
-}
+```
+web/            the framework (pure Blood, native-testable): html, templates, routes, router,
+                http types, wire formats, bindings + test layers
+web_host/       the Worker side: extern service (env.artery_* imports), .Live layers, bundle
+js/shim.mjs     the JS host: instance pool, JSPI imports, marshalling (copied into each app's build/)
+bin/artery.mjs  the CLI; template/ is what `artery new` copies
+tests/refusals/ compile-fail fixtures + check.sh
+examples/notes/ a KV app with tests (its worker/ entry is hand-written; run with js/dev.mjs)
+examples/bench/ the deployed bench app, its JS twin, load.mjs and cpu.mjs
 ```
 
-Types: `web.Request` (`method`, `url`, `headers`, `body`; `.path()`, `.query(name)`,
-`.form(name)`, `.header(name)`, `.text()`, `.route(method, pattern) -> Option<web.Params>`),
-`web.Params.get(name)` (decoded), `web.Headers` (case-insensitive, refuses CR/LF),
-`web.Response` (`.html(status, SafeHtml)`, `.text`, `.json`, `.redirect`, `.not_found`).
-Patterns: literal segments, `{name}`, trailing `*`; HEAD matches GET.
+## Measured on Cloudflare
 
-Bindings are Blood services: `web.Kv` (`get/put/delete`, `fails { web.BindingError }`) and
-`web.Vars` (`get`). `.Live` layers live in `web_host` and need the extern service; `.Memory`
-layers in `web` keep state in `Shared<Mutex<Map>>`. Tests:
+`examples/bench` (Blood) and `examples/bench/twin` (the same routes in plain JavaScript) were
+deployed to workers.dev on 2026-12-22 as `artery-bench` and `artery-bench-js`, with one KV
+namespace, D1 database and R2 bucket, then all deleted. `load.mjs` (from homelab2, Cloudflare's
+CMH colo) sent each route as its own phase, 8 requests in flight to each Worker at once;
+`cpu.mjs` read CPU and wall time for each phase's window from Workers analytics (GraphQL). Two
+runs; outputs checked identical (the page differs only by two trailing newlines).
 
-```blood
-test "home counts visits in KV and renders the page" {
-    provide { web.Kv.Memory, web.Vars.Memory } {
-        web.VarsControl.set("GREETING", "Hi there")
-        let first = notes.handle(web.Request.of("GET", "/"))
-        assert first.status == 200 && first.text_body().contains("visitor number 1.")
-    }
-}
-```
+Upload: **133 KiB, 48.8 KiB gzipped** (JS twin: 2 KiB). Cloudflare's reported startup time: 1 ms.
 
-The wasm entry, per app (its own package, `examples/notes/worker/`):
-
-```blood
-@export("bw_handle")
-pub fn bw_handle(req: [u8]) -> u32 {
-    provide { web.host.Sys, web.Kv.Live, web.Vars.Live } {
-        web.host.respond(notes.handle(web.host.request(req)))
-    }
-    0
-}
-```
-
-### Findings
-
-- **JSPI works with Blood's wasm.** A suspending import called 20 recursive Blood frames
-  deep resumed correctly (Node 24, no flags), and every KV call in workerd goes through it.
-  cgull's notes already confirmed JSPI on production Workers (2026-11-29).
-- **Instances can be reused without a memory reset.** Blood frees what it allocates: after
-  50,000 pooled requests the instance's memory was still 1,114,112 bytes (17 pages). cgull
-  needed a snapshot reset because C never frees; here the shim just pools (16 idle max, drop
-  on trap or >16 MB).
-- **Traps:** a trap is a wasm `unreachable`; the shim answers 500, logs Blood's trap record
-  (`__blood_last_trap_ptr()` → `{kind, expr, fn, fn_len}`, a function id in release builds),
-  and drops the instance. The next request is fine.
-
-### Sizes and latency
-
-| | |
-|---|---|
-| `notes.wasm` (templates, router, KV, vars, release build) | **114,327 bytes, 41.7 KB gzipped** |
-| minimal Blood export with 3 imports (scratch) | 16.6 KB |
-| hello-world `main` (no imports) | 3.2 KB |
-| clean `blood test` (21 tests) / clean wasm build | 3.5 s / 2.8 s |
-
-In-process (Node 24, through the real shim, in-memory KV):
-
-| | |
-|---|---|
-| `new WebAssembly.Instance` | 114 µs |
-| pooled request, GET /hello/x or GET / | ~120 µs |
-| unpooled request | ~310–340 µs |
-
-Over HTTP under local workerd (Miniflare 5.20261217.1), 300 sequential requests, p50,
-against `js/twin.mjs`, a plain-JS Worker doing the same work (the /hello pages are byte-identical):
+CPU per request, ms (p50 / p90 / p99), run 1 then run 2:
 
 | Route | Blood | JS twin |
 |---|---|---|
-| GET /hello/bench | 3.0 ms | 3.3–4.1 ms |
-| GET / (3 KV ops) | 17.4–18.0 ms | 16.7–17.8 ms |
-| 404 | 2.7 ms | 2.7 ms |
+| `/hello/{name}` (text) | 0.44 / 0.69 / 5.9, then 0.34 / 0.66 / 4.0 | 0.15 / 0.29 / 1.0, then 0.14 / 0.20 / 0.5 |
+| `/page` (20-row template page) | 0.37 / 0.61 / 3.8, then 0.34 / 0.73 / 5.0 | 0.19 / 0.29 / 2.8, then 0.17 / 0.26 / 0.3 |
+| `/kv` (KV get + put) | 0.82 / 1.53 / 18, then 0.95 / 1.30 / 15 | 0.39 / 0.51 / 0.8, then 0.36 / 0.48 / 0.9 |
+| `/d1/{id}` (one D1 query) | 1.34 / 1.66 / 6.5, then 0.77 / 1.13 / 4.8 | 0.52 / 0.73 / 1.1, then 0.52 / 0.76 / 1.4 |
 
-Equal within noise; local KV and the loopback dominate. Workerd freezes `performance.now()`
-during synchronous work, so the shim's `server-timing` header is meaningless locally; real CPU
-numbers need a deploy (cgull's GraphQL CPU bench would carry over).
+Latency the client saw (time to first byte, ms p50 / p90, run 1): `/hello` 42 / 68 vs 40 / 66;
+`/page` 43 / 55 vs 43 / 58; `/kv` 241 / 351 vs 239 / 320; `/d1` 69 / 87 vs 66 / 93. Wall time in
+the Worker, p50: `/hello` 0.84 vs 0.33 ms, `/kv` 199 vs 194 ms, `/d1` 28 vs 26 ms. Zero errors.
+
+Reading it: Blood costs about 0.2 ms more CPU than JS at the median for pure routes, and 0.3-0.8
+ms more when it awaits bindings; the tail (p99) is several ms worse. Users can't see it: latency
+is network and binding round trips, and is the same within noise. The module's own work is not
+the cost: in Node, a pooled Blood `/hello` takes 48 µs against 22 µs for a bare JS
+Request/Response, a `/page` 60 µs, and a `promising` call 1.5 µs. Likely causes, not yet pinned
+down: per-isolate cold work (lazy wasm compilation, new instances on pool misses, spread over
+many isolates at this traffic), and JSPI stack switching on real I/O (the KV/D1 gap). Both
+are far under the free plan's 10 ms CPU limit.
+
+Right after a deploy, about half the requests got Cloudflare's `error code: 1042`/`1104` for
+roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 
 ## Open problems
 
-1. **Per-app export boilerplate.** The `@export` + `provide { ... }` wrapper has to be written
-   by the app: a deriver can emit functions (`std.meta.Item.Fn`) but not `@export` ones (no
-   export name field), and an export must be non-generic with no `needs`. Options: ask
-   upstream for `export_name` on `Item.Fn`; or generate the 8-line file from the tool; or keep
-   it as a documented idiom.
-2. **`--allow-undefined` has to live in its own package.** `common: Link { ld_flags: [...] }`
-   applies to native links too, so `blood test` failed to link (`clang: unknown argument`)
-   when the handler's package carried it. Hence `examples/notes/worker/`. A wasm-only `Link`
-   field upstream would remove the split.
-3. **Routing.** Function-pointer types can't carry `needs` (`fn(str) -> str needs { S }` is
-   a syntax error), and closures can't be stored, so a runtime route table of effectful
-   handlers isn't possible. Closures with effects can be passed as arguments (tested). Today
-   routing is `if req.route(...) is .Some(p)`. The Blood-native answer is probably a derive
-   on a service, like pkg/http's `@derive(http.Api)` (`@http.get(path: "/x/{id}")` on ops,
-   typed params). Worth doing next.
-4. **Compiler rough edges seen:** a layer implementing two services that share an op name
-   (`get`) gave `internal_error: direct seal encode` instead of a clean error; `(r.1)(path)`
-   gave `not_built_yet: construct: malformed`. Pre-alpha; worth reporting upstream.
-5. **Bindings beyond KV.** D1 (prepare/bind/rows), R2, outgoing `fetch`, cron, Durable
-   Objects are not done. They follow the KV pattern: one suspending import per call, bytes
-   back through `bw_take`; D1 rows want a typed binary format like cgull's, and a
-   `@derive(web.Row)` (or reuse of `pkg/sql`'s Row derive) would map them to structs.
-6. **Data copies.** Every value crosses as bytes and is copied into a fresh Blood buffer;
-   fine for pages and KV values, worth revisiting for large bodies (streaming, R2).
-7. **Template gaps:** `Option` blocks, other integer widths, generic structs, partial
-   attributes (`{#if}` around a whole attribute), `{@html}`-style raw holes for `SafeHtml`
-   are all small additions. Whitespace control (trimming template indentation) is a choice.
-8. **Pre-alpha churn.** The repo's docs at HEAD are already ahead of the 0.0.19 toolchain,
-   and the language has no back-compat promise before 1.0.
-
-## Recommended next steps
-
-1. Routing: a `@derive(web.Routes)` on a service, modelled on `pkg/http/app/route.blood`
-   (typed path params, method attrs, a generated dispatcher), replacing the `if` chain.
-2. Tooling like cgull's: `blood-web new/build/dev/deploy` (or a `cf`/Vite plugin) that builds
-   the wasm, writes the Worker entry and the `@export` file, and runs `cf dev`.
-3. D1 and `fetch`, then R2, following the KV pattern; a typed row format.
-4. Deploy a throwaway Worker to measure real CPU time against the JS twin (needs your OK).
-5. Template additions from the list above; then a Book-style doc site, as for cgull.
-6. Report the two compiler errors upstream (with minimal repros) if you want to.
+1. **CPU overhead vs JS** (above): find where the extra 0.2-0.8 ms goes on Cloudflare
+   (profile per-isolate startup and JSPI suspension; consider `--debug`-free builds with
+   smaller code, caching the compiled module, fewer imports).
+2. **Templates:** `Option` blocks, other integer widths, generic structs, partial attributes;
+   whitespace control (the trailing newline of a template is dropped, inner indentation kept).
+3. **Routing:** several failure types per route; query/form/header parameters by attribute;
+   mounting sub-services; reverse URLs.
+4. **D1 fake** has no SQL engine; a real SQLite for native tests would need FFI (pkg/sql?).
+5. **Framework distribution:** apps get copies of `web`/`web_host` from a `file:` npm
+   dependency. A Git source (`Dep { source: .Git { url, tag, path } }`) would be the Blood way
+   once there's a repo.
+6. **Compiler rough edges seen** (pre-alpha): a layer implementing two services that share an op
+   name gives `internal_error: direct seal encode`; `(r.1)(path)` gives `not_built_yet`;
+   `.clone()` of a `get_view` result stays a view. Worth reporting upstream.
+7. **Data copies:** every value crosses as bytes into a fresh Blood buffer; fine for pages and
+   rows, worth revisiting for large bodies (streaming, R2).
+8. **Not done:** cron triggers, Durable Objects, queues, streaming bodies, cookies/sessions.
 
 ## Decisions for Matthew
 
-- **A name** (and whether the repo goes public).
-- **Template attribute spelling:** keep `@web.html("""...""")` (needs the marker trait
-  `web.html`), or use the trait's own attribute, `@web.Template("""...""")`, which needs no
-  marker. Both work.
-- **Strict templates:** end tags must be explicit and in order (no implicit `</p>`/`</li>`).
-  Good for catching mistakes; stricter than browsers.
-- **Routing style:** a derive on a service (typed, like `http.Api`) vs the current
-  `req.route(...)` chain.
-- **Tooling:** standalone CLI like cgull, or lean on `cf` + a Vite plugin from the start.
-- **Depend on pkg/http** (for `HtmlBuf`, headers, cookies) or stay self-contained as now.
+- **GitHub repo:** create `matthewp/artery`, public or private? (Nothing is pushed yet.)
+- **Namespace:** keep the Blood namespace `web` (`@derive(web.Template)`, `web.Kv`) or rename it
+  `artery` (`@derive(artery.Template)`, `@artery.html`, `artery.Kv`)? A mechanical rename now;
+  harder later.
+- **Distribution:** npm `file:`/Git for the CLI, and a Blood Git dependency for the packages,
+  once there is a repo.
+- **Next priorities:** the CPU gap, more route parameter sources, cron/DOs, or a Book-style
+  docs site like cgull's.

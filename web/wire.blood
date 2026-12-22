@@ -1,0 +1,73 @@
+/// How a request crosses from the Worker's JavaScript into the module: one byte block of
+/// length-prefixed fields, all lengths little-endian u32.
+///
+///     method, url, header count, (name, value)*, body
+///
+/// Response headers go back as `name: value\n` lines (`web.Headers` refuses line breaks).
+namespace web
+
+priv fn read_u32(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at + 4 > b.len() { fail std.Malformed { at } }
+    let v: u64 = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+    at += 4
+    v
+}
+
+priv fn read_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let n: u64 = read_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let s: str = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+/// The request in `b`, as the shim wrote it.
+pub fn web.decode_request(b: [u8]) -> web.Request fails { std.Malformed } {
+    let at: u64 = 0
+    let method: str = read_str(b, mut at)?
+    let url: str = read_str(b, mut at)?
+    let count: u64 = read_u32(b, mut at)?
+    let headers: web.Headers = web.Headers.new()
+    for _ in 0..count {
+        let name: str = read_str(b, mut at)?
+        let value: str = read_str(b, mut at)?
+        headers.add(name, value)
+    }
+    let n: u64 = read_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let body: Vec<u8> = b[at..at + n].to_vec()
+    web.Request { method, url, headers, body }
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+/// `r` as the bytes `decode_request` reads (the shim's format), for tests and tools.
+pub fn web.encode_request(r: web.Request) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_str(mut out, r.method)
+    put_str(mut out, r.url)
+    out.push_u32_le(r.headers.len().to_u32())
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers.at(i)
+        put_str(mut out, k)
+        put_str(mut out, v)
+    }
+    put_str(mut out, r.body)
+    out
+}
+
+/// `h` as `name: value\n` lines.
+pub fn web.encode_headers(h: web.Headers) -> str {
+    let out: str = ""
+    for i in 0..h.len() {
+        let (k, v) = h.at(i)
+        out.push(k)
+        out.push(": ")
+        out.push(v)
+        out.push("\n")
+    }
+    out
+}

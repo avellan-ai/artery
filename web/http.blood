@@ -1,0 +1,235 @@
+/// The request a Worker is given and the response it answers with, as plain data, plus
+/// path routing. Nothing here talks to the host, so a handler is tested by building a
+/// `web.Request` and reading the `web.Response` it returns.
+namespace web
+
+/// Header names and values, in order, names matched ASCII case-insensitively.
+pub struct web.Headers {
+    priv items: Vec<(str, str)>
+}
+
+pub fn web.Headers.new() -> web.Headers {
+    web.Headers { items: [] }
+}
+
+/// The first value of `name`.
+pub fn web.Headers.get(h: web.Headers, name: str) -> Option<str> {
+    for kv in h.items {
+        if std.bytes.eq_ignore_ascii_case(kv.0, 0, kv.0.len(), name) && kv.0.len() == name.len() { return .Some(kv.1.clone()) }
+    }
+    .None
+}
+
+/// Adds `name: value`, keeping any earlier value. Refuses (drops) a name or value holding a
+/// line break, so a value cannot add a header of its own.
+pub fn web.Headers.add(mut h: web.Headers, name: str, value: str) {
+    if name.contains("\n") || name.contains("\r") || value.contains("\n") || value.contains("\r") || name.contains(":") { return }
+    h.items.push((name.clone(), value.clone()))
+}
+
+/// Sets `name` to `value`, replacing every earlier value.
+pub fn web.Headers.set(mut h: web.Headers, name: str, value: str) {
+    h.items.retain { kv => !(kv.0.len() == name.len() && std.bytes.eq_ignore_ascii_case(kv.0, 0, kv.0.len(), name)) }
+    h.add(name, value)
+}
+
+pub fn web.Headers.len(h: web.Headers) -> u64 {
+    h.items.len()
+}
+
+/// The `i`th header, for writing them out.
+pub fn web.Headers.at(h: web.Headers, i: u64) -> (str, str) {
+    h.items[i].clone()
+}
+
+pub struct web.Request {
+    pub method: str = "GET"
+    /// The whole URL, as the Worker got it (`https://host/path?query`).
+    pub url: str = "http://localhost/"
+    pub headers: web.Headers = web.Headers.new()
+    pub body: Vec<u8> = []
+}
+
+/// A request for tests: `method` and `path` (with any `?query`) on http://localhost.
+pub fn web.Request.of(method: str, path: str) -> web.Request {
+    web.Request { method: method.clone(), url: "http://localhost$path" }
+}
+
+/// The path, still percent-encoded, without the query (`/hello/you`).
+pub fn web.Request.path(r: web.Request) -> str {
+    let u: str = r.url
+    let start: u64 = 0
+    let scheme: u64 = u.find("://") ?? u.len()
+    if scheme < u.len() {
+        start = u.find_from("/", scheme + 3) ?? u.len()
+    }
+    let end: u64 = u.find_from("?", start) ?? u.len()
+    let hash: u64 = u.find_from("#", start) ?? u.len()
+    if hash < end { end = hash }
+    if start >= end { return "/" }
+    u[start..end].clone()
+}
+
+/// The query string without its `?`, still encoded.
+pub fn web.Request.query_string(r: web.Request) -> str {
+    let q: u64 = r.url.find("?") ?? r.url.len()
+    if q >= r.url.len() { return "" }
+    let end: u64 = r.url.find_from("#", q) ?? r.url.len()
+    r.url[q + 1..end].clone()
+}
+
+/// The first query parameter `name`, decoded (`+` is a space).
+pub fn web.Request.query(r: web.Request, name: str) -> Option<str> {
+    web.form_param(r.query_string(), name)
+}
+
+/// The first field `name` of an `application/x-www-form-urlencoded` body.
+pub fn web.Request.form(r: web.Request, name: str) -> Option<str> {
+    web.form_param(r.text(), name)
+}
+
+/// The first `name=value` pair of urlencoded `text` named `name`, decoded.
+pub fn web.form_param(text: str, name: str) -> Option<str> {
+    for pair in text.split("&") {
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k: str = web.url_decode(pair[0..eq].clone(), true)
+        if k == name {
+            return .Some(if eq < pair.len() { web.url_decode(pair[eq + 1..].clone(), true) } else { "" })
+        }
+    }
+    .None
+}
+
+pub fn web.Request.header(r: web.Request, name: str) -> Option<str> {
+    r.headers.get(name)
+}
+
+/// The body as text (invalid UTF-8 replaced).
+pub fn web.Request.text(r: web.Request) -> str {
+    std.text.from_utf8_lossy(r.body)
+}
+
+/// Path parameters a route captured: `{name}` segments, and `*` as `"*"`.
+pub struct web.Params {
+    priv items: Vec<(str, str)>
+}
+
+/// The decoded value of `{name}`, or empty when the route has no such segment.
+pub fn web.Params.get(p: web.Params, name: str) -> str {
+    for kv in p.items {
+        if kv.0 == name { return kv.1.clone() }
+    }
+    ""
+}
+
+/// `r`'s parameters when its method is `method` (HEAD also matches GET) and its path matches
+/// `pattern`: literal segments, `{name}` for one segment, and a final `*` for the rest.
+pub fn web.Request.route(r: web.Request, method: str, pattern: str) -> Option<web.Params> {
+    let m_ok: bool = r.method == method || (method == "GET" && r.method == "HEAD")
+    if !m_ok { return .None }
+    web.match_path(pattern, r.path())
+}
+
+/// `path`'s parameters when it matches `pattern`.
+pub fn web.match_path(pattern: str, path: str) -> Option<web.Params> {
+    let pat: Vec<str> = pattern.split("/")
+    let got: Vec<str> = path.split("/")
+    let items: Vec<(str, str)> = []
+    let n: u64 = pat.len()
+    for i in 0..n {
+        let seg: str = pat[i].clone()
+        if seg == "*" && i + 1 == n {
+            let rest: Vec<str> = got.slice(if i < got.len() { i } else { got.len() }, got.len())
+            items.push(("*", web.url_decode(std.text.join(rest, "/"), false)))
+            return .Some(web.Params { items })
+        }
+        if i >= got.len() { return .None }
+        if seg.len() > 2 && seg.starts_with("{") && seg.ends_with("}") {
+            if got[i].len() == 0 { return .None }
+            items.push((seg[1..seg.len() - 1].clone(), web.url_decode(got[i].clone(), false)))
+        } else if seg != got[i] {
+            return .None
+        }
+    }
+    if got.len() != n { return .None }
+    .Some(web.Params { items })
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 255 }
+}
+
+/// `s` percent-decoded (and `+` as space when `plus`); bad escapes stay as written, and
+/// invalid UTF-8 is replaced.
+pub fn web.url_decode(s: str, plus: bool) -> str {
+    if !s.contains("%") && !(plus && s.contains("+")) { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let hi: u8 = hex_val(s.byte(i + 1))
+            let lo: u8 = hex_val(s.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        if c == '+' && plus { out.push_byte(' ') } else { out.push_byte(c) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub struct web.Response {
+    pub status: u16 = 200
+    pub headers: web.Headers = web.Headers.new()
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// An HTML page.
+pub fn web.Response.html(status: u16, move page: web.SafeHtml) -> web.Response {
+    let h: web.Headers = web.Headers.new()
+    h.set("content-type", "text/html; charset=utf-8")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(page.as_str())
+    web.Response { status, headers: h, body: b }
+}
+
+/// Plain text.
+pub fn web.Response.text(status: u16, s: str) -> web.Response {
+    let h: web.Headers = web.Headers.new()
+    h.set("content-type", "text/plain; charset=utf-8")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    web.Response { status, headers: h, body: b }
+}
+
+/// JSON text, as written.
+pub fn web.Response.json(status: u16, s: str) -> web.Response {
+    let h: web.Headers = web.Headers.new()
+    h.set("content-type", "application/json")
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    web.Response { status, headers: h, body: b }
+}
+
+/// A 303 to `location`.
+pub fn web.Response.redirect(location: str) -> web.Response {
+    let h: web.Headers = web.Headers.new()
+    h.set("location", location)
+    web.Response { status: 303, headers: h }
+}
+
+pub fn web.Response.not_found() -> web.Response {
+    web.Response.text(404, "Not Found\n")
+}
+
+/// The body as text, for tests.
+pub fn web.Response.text_body(r: web.Response) -> str {
+    std.text.from_utf8_lossy(r.body.view_of())
+}

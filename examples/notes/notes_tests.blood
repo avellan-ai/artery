@@ -1,0 +1,34 @@
+namespace notes
+
+test "home counts visits in KV and renders the page" {
+    provide { web.Kv.Memory, web.Vars.Memory } {
+        web.VarsControl.set("GREETING", "Hi there")
+        let first = notes.handle(web.Request.of("GET", "/"))
+        assert first.status == 200
+        assert (first.headers.get("content-type") ?? "") == "text/html; charset=utf-8"
+        let body: str = first.text_body()
+        assert body.contains("<h1>Hi there</h1>") && body.contains("visitor number 1.") && body.contains("<p>No notes yet.</p>")
+        assert body.contains("<a href=\"/hello/Blood%20%26%20%3Cfriends%3E\">Say hello to Blood &amp; &lt;friends&gt;</a>")
+        let second = notes.handle(web.Request.of("GET", "/"))
+        assert second.text_body().contains("visitor number 2.")
+    }
+}
+
+test "notes are added by POST and listed escaped" {
+    provide { web.Kv.Memory, web.Vars.Memory } {
+        let post = web.Request { method: "POST", url: "http://localhost/notes", body: b"text=buy+%3Cmilk%3E" }
+        let r = notes.handle(post)
+        assert r.status == 303 && (r.headers.get("location") ?? "") == "/"
+        let home = notes.handle(web.Request.of("GET", "/"))
+        assert home.text_body().contains("<ul><li>buy &lt;milk&gt;</li></ul>")
+    }
+}
+
+test "hello greets by path parameter and unknown paths are 404" {
+    provide { web.Kv.Memory, web.Vars.Memory } {
+        let r = notes.handle(web.Request.of("GET", "/hello/A%20%3Cb%3E"))
+        assert r.status == 200 && r.text_body().contains("<h1>Hello, A &lt;b&gt;!</h1>")
+        assert r.text_body().starts_with("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Hello</title>")
+        assert notes.handle(web.Request.of("GET", "/nope")).status == 404
+    }
+}

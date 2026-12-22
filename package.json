@@ -1,0 +1,11 @@
+{
+  "name": "blood-web-spike",
+  "private": true,
+  "type": "module",
+  "volta": {
+    "node": "24.23.0"
+  },
+  "devDependencies": {
+    "miniflare": "^5.20261217.1"
+  }
+}

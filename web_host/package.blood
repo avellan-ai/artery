@@ -1,0 +1,11 @@
+/// `web_host`: the Worker side of `web`. Its extern service is the module's imports from the
+/// JavaScript shim (`env.bw_*`), and its `.Live` layers implement `web.Kv` and `web.Vars` over
+/// them. Wasm only: the Worker package that exports `bw_handle` links with `--allow-undefined`
+/// so the shim fills these imports.
+Package {
+    name: "web_host"
+    deps: [Dep { name: "web" }]
+    ffi: Ffi {
+        symbols: ["bw_kv_get", "bw_kv_put", "bw_kv_delete", "bw_var", "bw_take", "bw_pending", "bw_respond", "bw_log"]
+    }
+}

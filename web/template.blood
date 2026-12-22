@@ -52,6 +52,7 @@ pub fn web.derive_html_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
     std.meta.DerivePlan.Refuse { field: "", reason: "`@web.html(...)` is the template of `@derive(web.Template)`: derive `web.Template`, not `web.html`" }
 }
 
+@derive(Copy)
 priv struct Fns {
     static_markup: std.meta.Def
     text: std.meta.Def

@@ -1,0 +1,7 @@
+/// The spike's Worker: a page from a template, a route with a parameter, and KV.
+Package {
+    name: "notes"
+    deps: [
+        Dep { name: "web" }
+    ]
+}

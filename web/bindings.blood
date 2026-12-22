@@ -1,0 +1,81 @@
+/// What a Worker reaches outside itself, as services a handler names in `needs`:
+///
+///     pub fn handle(req: web.Request) -> web.Response needs { web.Kv, web.Vars } { .. }
+///
+/// On the Worker, `web_host` provides the `.Live` layers, which call the host through JSPI (the
+/// handler's stack is suspended while the Worker awaits). In tests, provide the `.Memory` layers:
+///
+///     provide { web.Kv.Memory, web.Vars.Memory } { web.VarsControl.set("GREETING", "hi") .. }
+namespace web
+
+/// A binding the Worker does not have, or a call it refused.
+pub struct web.BindingError {
+    pub binding: str
+    pub reason: str
+}
+
+/// Workers KV: string keys and values in a namespace bound as `binding` (`env.NOTES`).
+pub service web.Kv {
+    /// The value at `key`, or `.None` when there is none.
+    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError };
+    fn put(binding: str, key: str, value: str) fails { web.BindingError };
+    fn delete(binding: str, key: str) fails { web.BindingError };
+}
+
+/// The Worker's text variables and secrets (`env.NAME` when it is a string).
+pub service web.Vars {
+    fn get(name: str) -> Option<str>;
+}
+
+/// Lets a test set what `web.Vars.Memory` answers.
+pub service web.VarsControl {
+    fn set(name: str, value: str);
+}
+
+/// In-memory KV for tests: every namespace starts empty and exists on first use.
+pub layer web.Kv.Memory: web.Kv {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>> =
+        std.sync.Shared.new_mutex<Map<str, Map<str, str>>>(Map.new())
+    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError } {
+        mem_kv_get(state, binding, key)
+    }
+    fn put(binding: str, key: str, value: str) fails { web.BindingError } {
+        mem_kv_put(state, binding, key, .Some(value.clone()))
+    }
+    fn delete(binding: str, key: str) fails { web.BindingError } {
+        mem_kv_put(state, binding, key, .None)
+    }
+}
+
+/// In-memory variables for tests, set through `web.VarsControl.set`.
+pub layer web.Vars.Memory: web.Vars, web.VarsControl {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, str>>> =
+        std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+    fn get(name: str) -> Option<str> {
+        let got: Option<str> = .None
+        std.sync.Shared.with_mutex<Map<str, str>, ()>(state) { mut vars => got = vars.lookup(name) }
+        got
+    }
+    fn set(name: str, value: str) {
+        std.sync.Shared.with_mutex<Map<str, str>, ()>(state) { mut vars => vars.insert(name.clone(), value.clone()) }
+    }
+}
+
+priv fn mem_kv_get(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>, binding: str, key: str) -> Option<str> {
+    let got: Option<str> = .None
+    std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
+        if all.get_view(binding) is .Some(ns) { got = ns.lookup(key) }
+    }
+    got
+}
+
+priv fn mem_kv_put(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>, binding: str, key: str, value: Option<str>) {
+    std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
+        let ns: Map<str, str> = all.remove(binding) ?? Map.new()
+        match value {
+            .Some(v) => ns.insert(key.clone(), v.clone()),
+            .None => { let _ = ns.remove(key) },
+        }
+        all.insert(binding.clone(), move ns)
+    }
+}

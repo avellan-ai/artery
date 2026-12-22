@@ -1,0 +1,88 @@
+/// A small Worker: GET / counts visits and lists notes (both in KV), POST /notes adds one,
+/// GET /hello/{name} greets.
+namespace notes
+
+@derive(web.Template)
+@web.html("""
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{content}</body></html>
+    """)
+pub struct Layout {
+    title: str
+    content: web.SafeHtml
+}
+
+@derive(web.Template)
+@web.html("""
+    <main>
+      <h1>{greeting}</h1>
+      <p>You are visitor number {visits}.</p>
+      <form method="post" action="/notes"><input name="text" placeholder="A note"> <button>Add</button></form>
+      {#if has_notes}<ul>{#each notes as n}<li>{n}</li>{/each}</ul>{:else}<p>No notes yet.</p>{/if}
+      <p><a href="/hello/{name}">Say hello to {name}</a></p>
+    </main>
+    """)
+pub struct HomePage {
+    greeting: str
+    visits: u64
+    has_notes: bool
+    notes: Vec<str>
+    name: str
+}
+
+@derive(web.Template)
+@web.html("""
+    <main><h1>Hello, {name}!</h1><p><a href="/">Back</a></p></main>
+    """)
+pub struct HelloPage {
+    name: str
+}
+
+priv fn page(title: str, move content: web.SafeHtml) -> web.Response {
+    web.Response.html(200, web.render(Layout { title: title.clone(), content }))
+}
+
+priv fn home() -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
+    let seen: str = web.Kv.get("NOTES", "visits")? ?? "0"
+    let visits: u64 = (std.num.parse_u64(seen) ?? 0) + 1
+    web.Kv.put("NOTES", "visits", "$visits")?
+    let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+    let notes: Vec<str> = if text.len() == 0 { [] } else { text.split("\n") }
+    let greeting: str = web.Vars.get("GREETING") ?? "Notes"
+    let has_notes: bool = notes.len() > 0
+    page("Notes", web.render(HomePage { greeting, visits, has_notes, notes, name: "Blood & <friends>" }))
+}
+
+priv fn add_note(req: web.Request) -> web.Response needs { web.Kv } fails { web.BindingError } {
+    let note: str = (req.form("text") ?? "").replace("\n", " ").trim()
+    if note.len() > 0 {
+        let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+        if text.len() > 0 { text.push("\n") }
+        text.push(note)
+        web.Kv.put("NOTES", "notes", text)?
+    }
+    web.Response.redirect("/")
+}
+
+priv fn route(req: web.Request) -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
+    if req.route("GET", "/") is .Some(_) { return home()? }
+    if req.route("GET", "/hello/{name}") is .Some(p) {
+        return page("Hello", web.render(HelloPage { name: p.get("name") }))
+    }
+    if req.route("POST", "/notes") is .Some(_) { return add_note(req)? }
+    if req.route("GET", "/boom") is .Some(_) {
+        // A bug on purpose: indexing past the end traps, and the shim answers 500.
+        let none: Vec<str> = []
+        return web.Response.text(200, none[3])
+    }
+    web.Response.not_found()
+}
+
+/// The Worker's handler: plain Blood, testable with the `.Memory` layers.
+pub fn notes.handle(req: web.Request) -> web.Response needs { web.Kv, web.Vars } {
+    try {
+        route(req)?
+    } catch {
+        web.BindingError { binding, reason } => web.Response.text(500, "KV $binding: $reason\n"),
+    }
+}

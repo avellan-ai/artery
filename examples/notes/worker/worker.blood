@@ -1,0 +1,12 @@
+/// The Worker module: `notes.handle` with the host's layers. Built for wasm32 only.
+namespace notes.worker
+
+/// The module's entry for each request: the shim passes the request's bytes and gets the
+/// response through `bw_respond`.
+@export("bw_handle")
+pub fn bw_handle(req: [u8]) -> u32 {
+    provide { web.host.Sys, web.Kv.Live, web.Vars.Live } {
+        web.host.respond(notes.handle(web.host.request(req)))
+    }
+    0
+}

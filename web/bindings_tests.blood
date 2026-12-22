@@ -1,0 +1,18 @@
+namespace web
+
+priv fn kv_roundtrip() -> str needs { web.Kv } fails { web.BindingError } {
+    let before: str = web.Kv.get("NOTES", "n1")? ?? "(none)"
+    web.Kv.put("NOTES", "n1", "first")?
+    let after: str = web.Kv.get("NOTES", "n1")? ?? "(none)"
+    web.Kv.delete("NOTES", "n1")?
+    let gone: str = web.Kv.get("NOTES", "n1")? ?? "(none)"
+    "$before $after $gone"
+}
+
+test "memory layers give KV and vars" {
+    provide { web.Kv.Memory, web.Vars.Memory } {
+        web.VarsControl.set("GREETING", "hi")
+        assert (try kv_roundtrip()) is .Ok(s) && s == "(none) first (none)"
+        assert (web.Vars.get("GREETING") ?? "") == "hi" && web.Vars.get("NOPE") is .None
+    }
+}

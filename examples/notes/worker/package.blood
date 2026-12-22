@@ -1,0 +1,13 @@
+/// The wasm module for the notes Worker (`blood build notes_worker --target wasm32 --emit cdylib`).
+Package {
+    name: "notes_worker"
+    deps: [
+        Dep { name: "web" }
+        Dep { name: "web_host", allow_ffi: true }
+        Dep { name: "notes" }
+    ]
+    ffi: Ffi {
+        symbols: ["bw_handle"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

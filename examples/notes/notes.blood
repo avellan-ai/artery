@@ -42,6 +42,13 @@ priv fn page(title: str, move content: web.SafeHtml) -> web.Response {
     web.Response.html(200, web.render(Layout { title: title.clone(), content }))
 }
 
+/// The Worker's KV namespace, bound as NOTES: the visit count and the notes.
+@derive(web.Kv) @web.binding("NOTES")
+pub service notes.Store {
+    fn get(key: str) -> Option<str> fails { web.BindingError };
+    fn put(key: str, value: str) fails { web.BindingError };
+}
+
 /// The Worker's routes. `notes.App.handle` (derived) dispatches a request to them.
 @derive(web.Routes)
 pub service notes.App {
@@ -62,11 +69,11 @@ pub service notes.App {
 }
 
 /// The app itself, over KV and the Worker's variables.
-pub layer notes.App.Live: notes.App needs { web.Kv, web.Vars } {
+pub layer notes.App.Live: notes.App needs { notes.Store, web.Vars } {
     fn home() -> web.Response fails { web.BindingError } {
-        let seen: str = web.Kv.get("NOTES", "visits")? ?? "0"
+        let seen: str = notes.Store.get("visits")? ?? "0"
         let visits: u64 = (std.num.parse_u64(seen) ?? 0) + 1
-        web.Kv.put("NOTES", "visits", "$visits")?
+        notes.Store.put("visits", "$visits")?
         let notes: Vec<str> = all_notes()?
         let greeting: str = web.Vars.get("GREETING") ?? "Notes"
         let has_notes: bool = notes.len() > 0
@@ -80,10 +87,10 @@ pub layer notes.App.Live: notes.App needs { web.Kv, web.Vars } {
     fn add(req: web.Request) -> web.Response fails { web.BindingError } {
         let note: str = (req.form("text") ?? "").replace("\n", " ").trim()
         if note.len() > 0 {
-            let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+            let text: str = notes.Store.get("notes")? ?? ""
             if text.len() > 0 { text.push("\n") }
             text.push(note)
-            web.Kv.put("NOTES", "notes", text)?
+            notes.Store.put("notes", text)?
         }
         web.Response.redirect("/")
     }
@@ -102,7 +109,7 @@ pub layer notes.App.Live: notes.App needs { web.Kv, web.Vars } {
     }
 }
 
-priv fn all_notes() -> Vec<str> needs { web.Kv } fails { web.BindingError } {
-    let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+priv fn all_notes() -> Vec<str> needs { notes.Store } fails { web.BindingError } {
+    let text: str = notes.Store.get("notes")? ?? ""
     if text.len() == 0 { [] } else { text.split("\n") }
 }

@@ -1,0 +1,7 @@
+/// expect: `@derive(web.Kv)` on `Notes` needs the Worker binding it is: write @web.binding("NAME")
+namespace web.refusals
+
+@derive(web.Kv)
+pub service web.refusals.Notes {
+    fn get(key: str) -> Option<str> fails { web.BindingError };
+}

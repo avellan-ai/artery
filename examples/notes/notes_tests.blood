@@ -1,7 +1,7 @@
 namespace notes
 
 test "home counts visits in KV and renders the page" {
-    provide { web.Testing, notes.App.Live } {
+    provide { web.Testing, notes.Store.Memory, notes.App.Live } {
         web.VarsControl.set("GREETING", "Hi there")
         let first = notes.App.handle(web.Request.of("GET", "/"))
         assert first.status == 200
@@ -15,7 +15,7 @@ test "home counts visits in KV and renders the page" {
 }
 
 test "notes are added by POST and listed escaped" {
-    provide { web.Testing, notes.App.Live } {
+    provide { web.Testing, notes.Store.Memory, notes.App.Live } {
         let post = web.Request { method: "POST", url: "http://localhost/notes", body: b"text=buy+%3Cmilk%3E" }
         let r = notes.App.handle(post)
         assert r.status == 303 && (r.headers.get("location") ?? "") == "/"
@@ -25,7 +25,7 @@ test "notes are added by POST and listed escaped" {
 }
 
 test "hello greets by path parameter and unknown paths are 404" {
-    provide { web.Testing, notes.App.Live } {
+    provide { web.Testing, notes.Store.Memory, notes.App.Live } {
         let r = notes.App.handle(web.Request.of("GET", "/hello/A%20%3Cb%3E"))
         assert r.status == 200 && r.text_body().contains("<h1>Hello, A &lt;b&gt;!</h1>")
         assert r.text_body().starts_with("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Hello</title>")
@@ -34,8 +34,8 @@ test "hello greets by path parameter and unknown paths are 404" {
 }
 
 test "notes by number: typed path parameter, 404 and 405" {
-    provide { web.Testing, notes.App.Live } {
-        web.Kv.put("NOTES", "notes", "one\ntwo")?
+    provide { web.Testing, notes.Store.Memory, notes.App.Live } {
+        notes.Store.put("notes", "one\ntwo")?
         assert notes.App.handle(web.Request.of("GET", "/notes/2")).text_body().contains("<h1>Hello, two!</h1>")
         assert notes.App.handle(web.Request.of("GET", "/notes/3")).status == 404
         assert notes.App.handle(web.Request.of("GET", "/notes/x")).status == 404

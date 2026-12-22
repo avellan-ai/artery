@@ -1,0 +1,7 @@
+/// expect: `Photos`'s @web.binding name "my-photos" isn't a binding name
+namespace web.refusals
+
+@derive(web.R2) @web.binding("my-photos")
+pub service web.refusals.Photos {
+    fn head(key: str) -> Option<web.ObjectInfo> fails { web.BindingError };
+}

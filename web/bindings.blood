@@ -1,11 +1,22 @@
-/// What a Worker reaches outside itself, as services a handler names in `needs`:
+/// What a Worker reaches outside itself, as services a handler names in `needs`.
 ///
-///     pub fn handle(req: web.Request) -> web.Response needs { web.Kv, web.Vars } { .. }
+/// Each KV namespace, R2 bucket or D1 database is a service of its own, declared once with the
+/// Worker binding it stands for and the operations the app uses:
 ///
-/// On the Worker, `web_host` provides the `.Live` layers, which call the host through JSPI (the
-/// handler's stack is suspended while the Worker awaits). In tests, provide the `.Memory` layers:
+///     @derive(web.Kv) @web.binding("NOTES")
+///     pub service Notes {
+///         fn get(key: str) -> Option<str> fails { web.BindingError };
+///         fn put(key: str, value: str) fails { web.BindingError };
+///     }
 ///
-///     provide { web.Kv.Memory, web.Vars.Memory } { web.VarsControl.set("GREETING", "hi") .. }
+///     fn show(id: str) -> str needs { Notes } fails { web.BindingError } { Notes.get(id)? ?? "" }
+///
+/// The derive checks each operation against its kind's list (`web.Kv`, `web.R2`, `web.D1`) and
+/// writes two layers: `Notes.Live`, which calls `env.NOTES` on the Worker, and `Notes.Memory`,
+/// for native tests. A need names one namespace: code that `needs { Notes }` can't reach any
+/// other, and a service that declares only `get` is read-only.
+///
+/// Variables (`web.Vars`) and outgoing fetch (`web.Fetch`) stay single services.
 namespace web
 
 /// A binding the Worker does not have, or a call it refused.
@@ -14,12 +25,19 @@ pub struct web.BindingError {
     pub reason: str
 }
 
-/// Workers KV: string keys and values in a namespace bound as `binding` (`env.NOTES`).
-pub service web.Kv {
-    /// The value at `key`, or `.None` when there is none.
-    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError };
-    fn put(binding: str, key: str, value: str) fails { web.BindingError };
-    fn delete(binding: str, key: str) fails { web.BindingError };
+/// What `@web.binding("NAME")` holds: the Worker binding's name (`env.NAME`).
+pub struct web.BindingAttrs {
+    pub name: str = ""
+}
+
+/// `@web.binding("NAME")` on a `@derive(web.Kv)`, `@derive(web.R2)` or `@derive(web.D1)`
+/// service: which Worker binding it is. Never derived itself.
+@deriver(web.derive_binding_attr, attrs: web.BindingAttrs)
+pub trait binding {}
+
+@budget(max_steps: 1000)
+pub fn web.derive_binding_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@web.binding(\"NAME\")` names the binding of a `@derive(web.Kv)`, `@derive(web.R2)` or `@derive(web.D1)` service: derive one of those" }
 }
 
 /// The Worker's text variables and secrets (`env.NAME` when it is a string).
@@ -30,21 +48,6 @@ pub service web.Vars {
 /// Lets a test set what `web.Vars.Memory` answers.
 pub service web.VarsControl {
     fn set(name: str, value: str);
-}
-
-/// In-memory KV for tests: every namespace starts empty and exists on first use.
-pub layer web.Kv.Memory: web.Kv {
-    let state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>> =
-        std.sync.Shared.new_mutex<Map<str, Map<str, str>>>(Map.new())
-    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError } {
-        mem_kv_get(state, binding, key)
-    }
-    fn put(binding: str, key: str, value: str) fails { web.BindingError } {
-        mem_kv_put(state, binding, key, .Some(value.clone()))
-    }
-    fn delete(binding: str, key: str) fails { web.BindingError } {
-        mem_kv_put(state, binding, key, .None)
-    }
 }
 
 /// In-memory variables for tests, set through `web.VarsControl.set`.
@@ -61,24 +64,228 @@ pub layer web.Vars.Memory: web.Vars, web.VarsControl {
     }
 }
 
-priv fn mem_kv_get(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>, binding: str, key: str) -> Option<str> {
-    let got: Option<str> = .None
-    std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
-        if all.get_view(binding) is .Some(ns) { got = ns.lookup(key) }
-    }
-    got
+/// What every binding's `.Memory` layer keeps its data in, plus the variables and fetch fakes:
+/// `provide { web.Testing, Notes.Memory, my.App.Live } { .. }`.
+pub bundle web.Testing = { web.KvMemory.Store, web.R2Memory.Store, web.D1Memory.Fake, web.Vars.Memory, web.Fetch.Fake }
+
+// --- The binding derives (web.Kv, web.R2, web.D1 share this) -------------------------------
+
+/// One kind of binding, for the deriver: its trait's name, the operations a service of the
+/// kind may declare, and the two services its layers forward to (the Worker host's and the
+/// in-memory store's), whose operations are the same with the binding name first.
+priv struct BindKind {
+    derive: str
+    what: str
+    menu: Vec<MenuOp>
+    host: std.meta.Def
+    memory: std.meta.Def
 }
 
-priv fn mem_kv_put(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>, binding: str, key: str, value: Option<str>) {
-    std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
-        let ns: Map<str, str> = all.remove(binding) ?? Map.new()
-        match value {
-            .Some(v) => ns.insert(key.clone(), v.clone()),
-            .None => { let _ = ns.remove(key) },
+/// One operation a binding service may declare, as source text. Every one fails with
+/// `web.BindingError`. Keep these in step with web.KvHost, web.R2Host and web.D1Host (the
+/// tests declare every operation, so a drift fails to compile).
+priv struct MenuOp {
+    name: str
+    params: Vec<(str, str)>
+    ret: str
+}
+
+priv fn mop(name: str, params: Vec<(str, str)>, ret: str) -> MenuOp {
+    MenuOp { name: name.clone(), params: params.clone(), ret: ret.clone() }
+}
+
+priv fn kv_menu() -> Vec<MenuOp> {
+    [
+        mop("get", [("key", "str")], "Option<str>"),
+        mop("put", [("key", "str"), ("value", "str")], "()"),
+        mop("put_with", [("key", "str"), ("value", "str"), ("opts", "web.KvPut")], "()"),
+        mop("delete", [("key", "str")], "()"),
+        mop("list", [("opts", "web.KvList")], "web.KvPage"),
+    ]
+}
+
+priv fn r2_menu() -> Vec<MenuOp> {
+    [
+        mop("get", [("key", "str")], "Option<web.Object>"),
+        mop("put", [("key", "str"), ("body", "[u8]"), ("content_type", "str")], "web.ObjectInfo"),
+        mop("head", [("key", "str")], "Option<web.ObjectInfo>"),
+        mop("delete", [("key", "str")], "()"),
+        mop("list", [("opts", "web.R2List")], "web.R2Page"),
+        mop("serve", [("req", "web.Request"), ("key", "str")], "web.Response"),
+    ]
+}
+
+priv fn d1_menu() -> Vec<MenuOp> {
+    [
+        mop("query", [("sql", "str"), ("params", "Vec<web.Value>")], "Vec<web.Row>"),
+        mop("run", [("sql", "str"), ("params", "Vec<web.Value>")], "web.D1Run"),
+    ]
+}
+
+priv fn brefuse(reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: reason.clone() }
+}
+
+/// `ty` as it is written in source: `str`, `Option<str>`, `[u8]`, `Vec<web.Value>`.
+priv fn ty_text(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Unit => "()",
+        std.meta.TyNode.Bool => "bool",
+        std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => "str",
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U8 => "u8", std.meta.Scalar.U16 => "u16", std.meta.Scalar.U32 => "u32", std.meta.Scalar.U64 => "u64",
+            std.meta.Scalar.I8 => "i8", std.meta.Scalar.I16 => "i16", std.meta.Scalar.I32 => "i32", std.meta.Scalar.I64 => "i64",
+            std.meta.Scalar.F32 => "f32", std.meta.Scalar.F64 => "f64", std.meta.Scalar.F16 => "f16", std.meta.Scalar.Bool => "bool",
+        },
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let base: str = if info.generic_path.len() > 0 { info.generic_path.clone() } else { info.path.clone() }
+            let base: str = if base.contains("<") { base.split("<")[0].clone() } else { base }
+            let base: str = if base.starts_with("std.") && !base[4..base.len()].contains(".") { base[4..base.len()].clone() } else { base }
+            if args.len() == 0 { base } else {
+                let parts: Vec<str> = []
+                for a in args { parts.push(ty_text(s, a)) }
+                "$base<${std.text.join(parts, ", ")}>"
+            }
+        },
+        std.meta.TyNode.Slice { elem } => "[${ty_text(s, elem)}]",
+        std.meta.TyNode.Array { len, elem } => "[${ty_text(s, elem)}; $len]",
+        std.meta.TyNode.View { elem } => ty_text(s, elem),
+        std.meta.TyNode.Mut { elem } => ty_text(s, elem),
+        std.meta.TyNode.Tuple { items } => {
+            let parts: Vec<str> = []
+            for a in items { parts.push(ty_text(s, a)) }
+            "(${std.text.join(parts, ", ")})"
+        },
+        _ => "?",
+    }
+}
+
+/// The line a service writes to declare `m`.
+priv fn op_line(m: MenuOp) -> str {
+    let ps: Vec<str> = []
+    for p in m.params { ps.push("${p.0}: ${p.1}") }
+    let arrow: str = if m.ret == "()" { "" } else { " -> ${m.ret}" }
+    "fn ${m.name}(${std.text.join(ps, ", ")})$arrow fails { web.BindingError };"
+}
+
+priv fn menu_text(k: BindKind) -> str {
+    let lines: Vec<str> = []
+    for m in k.menu { lines.push(op_line(m)) }
+    std.text.join(lines, " ")
+}
+
+/// Whether the service's `op` is declared as `m` says (parameter names aside).
+priv fn same_sig(s: std.meta.Schema, op: std.meta.FnSig, m: MenuOp) -> bool {
+    if op.params.len() != m.params.len() { return false }
+    for i in 0..op.params.len() {
+        if ty_text(s, op.params[i].ty) != m.params[i].1 { return false }
+    }
+    if ty_text(s, op.return_type) != m.ret { return false }
+    op.fails.len() == 1 && std.meta.def_info(s, op.fails[0]).path == "web.BindingError"
+}
+
+/// The binding name from `@web.binding("NAME")` among the service's attributes.
+priv fn binding_name(s: std.meta.Schema, target: str, k: BindKind, attrs: Vec<std.meta.Attr>) -> str fails { std.meta.Refused } {
+    let battr: std.meta.Def = std.meta.declared_use(s, "web.binding")?
+    let found: Option<str> = .None
+    for a in attrs {
+        if a.by.id != battr.id { continue }
+        if found is .Some(_) { fail brefuse("`$target` has two @web.binding attributes; give it one") }
+        let name: Option<str> = .None
+        for x in a.args {
+            match x.value {
+                std.meta.AttrValue.Str { value } => name = .Some(value.clone()),
+                _ => fail brefuse("`$target`'s @web.binding takes the binding's name, like @web.binding(\"NOTES\")"),
+            }
         }
-        all.insert(binding.clone(), move ns)
+        found = .Some(name ?? "")
+    }
+    let name: str = match found {
+        .Some(n) => n,
+        .None => fail brefuse("`@derive(${k.derive})` on `$target` needs the Worker binding it is: write @web.binding(\"NAME\") (as in env.NAME)"),
+    }
+    if name.len() == 0 { fail brefuse("`$target`'s @web.binding name is empty: write the Worker binding's name, like @web.binding(\"NOTES\")") }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+        if !ok { fail brefuse("`$target`'s @web.binding name \"$name\" isn't a binding name (letters, digits and _, not starting with a digit)") }
+    }
+    name
+}
+
+/// `Backend.op("NAME", p0, p1, ..)?`
+priv fn forward(mut b: std.meta.Builder, backend: std.meta.Def, binding: str, op: std.meta.OpSig) -> std.meta.Expr {
+    let args: Vec<std.meta.CallArg> = [std.meta.read_arg(std.meta.str_lit(mut b, binding))]
+    for i in 0..op.sig.params.len() {
+        args.push(std.meta.read_arg(std.meta.param(mut b, i.to_u32())))
+    }
+    let c: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: backend, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: c })
+}
+
+priv fn build_binding(s: std.meta.Schema, k: BindKind) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let target: str = info.name.clone()
+    let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
+        fail brefuse("`${k.derive}` can only be derived for a service, like `pub service Notes { fn get(key: str) -> Option<str> fails { web.BindingError }; }`")
+    }
+    let name: str = binding_name(s, target, k, attrs)?
+    if ops.len() == 0 {
+        fail brefuse("`$target` declares no operations: list the ones it uses, from ${k.derive}'s: ${menu_text(k)}")
+    }
+    for op in ops {
+        let opname: str = op.sig.name.clone()
+        let want: Option<MenuOp> = .None
+        for x in k.menu { if x.name == opname { want = .Some(x.clone()) } }
+        match want {
+            .None => fail brefuse("`$target.$opname` isn't a ${k.what} operation; ${k.derive}'s are: ${menu_text(k)}"),
+            .Some(w) => if !same_sig(s, op.sig, w) {
+                fail brefuse("`$target.$opname` should be declared `${op_line(w)}`")
+            },
+        }
+    }
+    let b = std.meta.builder(s)
+    let live: Vec<std.meta.ImplFn> = []
+    let memory: Vec<std.meta.ImplFn> = []
+    for op in ops {
+        live.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body: forward(mut b, k.host, name, op) })
+        memory.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body: forward(mut b, k.memory, name, op) })
+    }
+    let host_ty: std.meta.Ty = std.meta.named_ty(mut b, k.host)
+    let memory_ty: std.meta.Ty = std.meta.named_ty(mut b, k.memory)
+    std.meta.items(b, [
+        std.meta.Item.Layer { name: "$target.Live", params: [], needs: [host_ty], ops: live },
+        std.meta.Item.Layer { name: "$target.Memory", params: [], needs: [memory_ty], ops: memory },
+    ])
+}
+
+priv fn derive_kind(s: std.meta.Schema, derive: str, what: str, menu: Vec<MenuOp>, host: str, memory: str) -> std.meta.DerivePlan {
+    try {
+        let k: BindKind = BindKind {
+            derive: derive.clone(),
+            what: what.clone(),
+            menu: menu.clone(),
+            host: std.meta.declared_use(s, host)?,
+            memory: std.meta.declared_use(s, memory)?,
+        }
+        build_binding(s, k)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
     }
 }
 
-/// Every binding's test layer, for `provide { web.Testing, my.App.Live } { .. }`.
-pub bundle web.Testing = { web.Kv.Memory, web.Vars.Memory, web.D1.Fake, web.Fetch.Fake, web.R2.Memory }
+@budget(max_steps: 5000000)
+pub fn web.derive_kv(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "web.Kv", "KV", kv_menu(), "web.KvHost", "web.KvMemory")
+}
+
+@budget(max_steps: 5000000)
+pub fn web.derive_r2(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "web.R2", "R2", r2_menu(), "web.R2Host", "web.R2Memory")
+}
+
+@budget(max_steps: 5000000)
+pub fn web.derive_d1(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "web.D1", "D1", d1_menu(), "web.D1Host", "web.D1Memory")
+}

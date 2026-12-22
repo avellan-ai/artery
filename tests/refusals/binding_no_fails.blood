@@ -1,0 +1,7 @@
+/// expect: `Db.run` should be declared `fn run(sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError };`
+namespace web.refusals
+
+@derive(web.D1) @web.binding("DB")
+pub service web.refusals.Db {
+    fn run(sql: str, params: Vec<web.Value>) -> web.D1Run;
+}

@@ -256,3 +256,10 @@ priv fn percent_into(mut out: std.bytes.Bytes, s: str) {
         }
     }
 }
+
+/// `s` percent-encoded: every byte but `A-Z a-z 0-9 - . _ ~` as `%XX`.
+pub fn web.url_encode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    percent_into(mut out, s)
+    out.into_str_lossy()
+}

@@ -54,7 +54,25 @@ pub service bench.App {
     fn fetch() -> str fails { web.BindingError }
 }
 
-pub layer bench.App.Live: bench.App needs { web.Kv, web.D1, web.R2, web.Fetch } {
+@derive(web.Kv) @web.binding("KV")
+pub service bench.Counts {
+    fn get(key: str) -> Option<str> fails { web.BindingError };
+    fn put(key: str, value: str) fails { web.BindingError };
+}
+
+@derive(web.D1) @web.binding("DB")
+pub service bench.Db {
+    fn query(sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError };
+    fn run(sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError };
+}
+
+@derive(web.R2) @web.binding("FILES")
+pub service bench.Files {
+    fn get(key: str) -> Option<web.Object> fails { web.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
+}
+
+pub layer bench.App.Live: bench.App needs { bench.Counts, bench.Db, bench.Files, web.Fetch } {
     fn hello(name: str) -> str { "Hello, $name!\n" }
 
     fn page() -> web.Response {
@@ -68,17 +86,17 @@ pub layer bench.App.Live: bench.App needs { web.Kv, web.D1, web.R2, web.Fetch } 
     /// One KV read and one write. The write goes to a key of its own (the request's cf-ray),
     /// since KV takes about one write a second to any one key.
     fn kv(req: web.Request) -> str fails { web.BindingError } {
-        let n: u64 = (std.num.parse_u64(web.Kv.get("KV", "count")? ?? "0") ?? 0) + 1
+        let n: u64 = (std.num.parse_u64(bench.Counts.get("count")? ?? "0") ?? 0) + 1
         let key: str = "hit-".concat(req.header("cf-ray") ?? "local")
-        web.Kv.put("KV", key, "$n")?
+        bench.Counts.put(key, "$n")?
         "count $n, wrote $key\n"
     }
 
     fn d1_setup() -> str fails { web.BindingError } {
-        let _ = web.D1.run("DB", "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL)", [])?
-        let _ = web.D1.run("DB", "DELETE FROM items", [])?
+        let _ = bench.Db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL)", [])?
+        let _ = bench.Db.run("DELETE FROM items", [])?
         for i in 1..21i64 {
-            let _ = web.D1.run("DB", "INSERT INTO items (id, name, price) VALUES (?, ?, ?)", [
+            let _ = bench.Db.run("INSERT INTO items (id, name, price) VALUES (?, ?, ?)", [
                 web.Value.Int { value: i }, web.Value.Text { value: "Item $i" }, web.Value.Int { value: 100 + i * 7 },
             ])?
         }
@@ -87,15 +105,15 @@ pub layer bench.App.Live: bench.App needs { web.Kv, web.D1, web.R2, web.Fetch } 
 
     /// One D1 query: a row by id.
     fn d1(id: i64) -> web.Response fails { web.BindingError } {
-        let rows: Vec<web.Row> = web.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
+        let rows: Vec<web.Row> = bench.Db.query("SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
         if rows.len() == 0 { return web.Response.not_found() }
         let r: web.Row = rows[0].clone()
         web.Response.json(200, "{\"id\":${r.int("id")},\"name\":\"${r.text("name")}\",\"price\":${r.int("price")}}")
     }
 
     fn r2() -> str fails { web.BindingError } {
-        web.R2.put("FILES", "hello.txt", b"hello from blood", "text/plain")?
-        match web.R2.get("FILES", "hello.txt")? {
+        let _ = bench.Files.put("hello.txt", b"hello from blood", "text/plain")?
+        match bench.Files.get("hello.txt")? {
             .Some(o) => "${o.content_type}: ${std.text.from_utf8_lossy(o.body)}\n",
             .None => "missing\n",
         }

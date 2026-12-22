@@ -4,7 +4,7 @@ namespace notes.worker
 
 @export("artery_handle")
 pub fn artery_handle(req: [u8]) -> u32 {
-    provide { web.host.Worker, notes.App.Live } {
+    provide { web.host.Worker, notes.Store.Live, notes.App.Live } {
         web.host.respond(notes.App.handle(web.host.request(req)))
     }
     0

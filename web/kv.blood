@@ -1,0 +1,136 @@
+/// Workers KV, one service per namespace:
+///
+///     @derive(web.Kv) @web.binding("NOTES")
+///     pub service Notes {
+///         fn get(key: str) -> Option<str> fails { web.BindingError };
+///         fn put(key: str, value: str) fails { web.BindingError };
+///         fn list(opts: web.KvList) -> web.KvPage fails { web.BindingError };
+///     }
+///
+///     Notes.put("a", "1")?
+///     Notes.put_with("session:9", token, expiration_ttl: 3600)?
+///     let page = Notes.list(prefix: "session:")?
+///
+/// The operations a KV service may declare are `web.KvHost`'s, less the binding: `get`,
+/// `put`, `put_with`, `delete`, `list`. `Notes.Live` calls `env.NOTES`; `Notes.Memory` keeps
+/// the values in `web.KvMemory.Store` (in `web.Testing`).
+namespace web
+
+/// A KV namespace as a service; see the namespace doc above.
+@deriver(
+    web.derive_kv,
+    attr_owner: web.binding,
+    outputs: ["layer {T}.Live", "layer {T}.Memory"],
+    uses: [web.binding, web.KvHost, web.KvMemory],
+)
+pub trait Kv {}
+
+/// How `put_with` stores a value: `expiration_ttl` seconds from now, or at `expiration`
+/// (seconds since the epoch); 0 for never.
+pub struct web.KvPut {
+    pub expiration_ttl: u64 = 0
+    pub expiration: u64 = 0
+}
+
+/// Which keys `list` returns: those starting with `prefix`, at most `limit` (0 for KV's
+/// default, 1000), after `cursor` (from the last page).
+pub struct web.KvList {
+    pub prefix: str = ""
+    pub cursor: str = ""
+    pub limit: u64 = 0
+}
+
+/// One page of keys, in order. When `complete` is false, pass `cursor` for the next page.
+pub struct web.KvPage {
+    pub keys: Vec<str> = []
+    pub cursor: str = ""
+    pub complete: bool = true
+}
+
+/// Every KV namespace on the Worker, by binding name. For derived layers: an app names its
+/// own `@derive(web.Kv)` services instead. `web.KvHost.Live` is in web_host.
+pub service web.KvHost {
+    /// The value at `key`, or `.None` when there is none.
+    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError };
+    fn put(binding: str, key: str, value: str) fails { web.BindingError };
+    fn put_with(binding: str, key: str, value: str, opts: web.KvPut) fails { web.BindingError };
+    fn delete(binding: str, key: str) fails { web.BindingError };
+    fn list(binding: str, opts: web.KvList) -> web.KvPage fails { web.BindingError };
+}
+
+/// The same operations over memory, for `.Memory` layers.
+pub service web.KvMemory {
+    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError };
+    fn put(binding: str, key: str, value: str) fails { web.BindingError };
+    fn put_with(binding: str, key: str, value: str, opts: web.KvPut) fails { web.BindingError };
+    fn delete(binding: str, key: str) fails { web.BindingError };
+    fn list(binding: str, opts: web.KvList) -> web.KvPage fails { web.BindingError };
+}
+
+/// In-memory KV: every namespace starts empty. Expirations are kept but never reached (no clock).
+pub layer web.KvMemory.Store: web.KvMemory {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>> =
+        std.sync.Shared.new_mutex<Map<str, Map<str, str>>>(Map.new())
+    fn get(binding: str, key: str) -> Option<str> fails { web.BindingError } {
+        let got: Option<str> = .None
+        std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
+            if all.get_view(binding) is .Some(ns) { got = ns.lookup(key) }
+        }
+        got
+    }
+    fn put(binding: str, key: str, value: str) fails { web.BindingError } {
+        mem_kv_set(state, binding, key, .Some(value.clone()))
+    }
+    fn put_with(binding: str, key: str, value: str, opts: web.KvPut) fails { web.BindingError } {
+        let _ = opts
+        mem_kv_set(state, binding, key, .Some(value.clone()))
+    }
+    fn delete(binding: str, key: str) fails { web.BindingError } {
+        mem_kv_set(state, binding, key, .None)
+    }
+    fn list(binding: str, opts: web.KvList) -> web.KvPage fails { web.BindingError } {
+        let keys: Vec<str> = []
+        std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
+            if all.get_view(binding) is .Some(ns) { keys = ns.keys() }
+        }
+        web.kv_page(keys, opts)
+    }
+}
+
+priv fn mem_kv_set(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>>>, binding: str, key: str, value: Option<str>) {
+    std.sync.Shared.with_mutex<Map<str, Map<str, str>>, ()>(state) { mut all =>
+        let ns: Map<str, str> = all.remove(binding) ?? Map.new()
+        match value {
+            .Some(v) => ns.insert(key.clone(), v.clone()),
+            .None => { let _ = ns.remove(key) },
+        }
+        all.insert(binding.clone(), move ns)
+    }
+}
+
+/// One page of `keys` as `list` would answer: sorted, filtered by prefix, after the cursor
+/// (here, the last key of the page before), at most `limit` (1000 when 0).
+pub fn web.kv_page(keys: Vec<str>, opts: web.KvList) -> web.KvPage {
+    let all: Vec<str> = []
+    for k in keys { if k.starts_with(opts.prefix) && k > opts.cursor { all.push(k.clone()) } }
+    all.sort()
+    let limit: u64 = if opts.limit == 0 { 1000 } else { opts.limit }
+    if all.len() <= limit { return web.KvPage { keys: all, cursor: "", complete: true } }
+    let page: Vec<str> = []
+    for i in 0..limit { page.push(all[i].clone()) }
+    let cursor: str = page[page.len() - 1].clone()
+    web.KvPage { keys: page, cursor, complete: false }
+}
+
+/// A list page as the shim sends it: complete (u8), cursor, count, then each key.
+pub fn web.decode_kv_page(b: [u8]) -> web.KvPage fails { std.Malformed } {
+    let at: u64 = 0
+    if b.len() < 1 { fail std.Malformed { at: 0 } }
+    let complete: bool = b[0] != 0
+    at = 1
+    let cursor: str = web.wire_str(b, mut at)?
+    let n: u64 = web.wire_u32(b, mut at)?
+    let keys: Vec<str> = []
+    for _ in 0..n { keys.push(web.wire_str(b, mut at)?) }
+    web.KvPage { keys, cursor, complete }
+}

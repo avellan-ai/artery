@@ -5,25 +5,41 @@ priv fn get(path: str) -> web.Response needs { {{PKG}}.App } {
 }
 
 test "home greets with the GREETING variable" {
-    provide { web.Testing, {{PKG}}.App.Live } {
+    provide { web.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
         web.VarsControl.set("GREETING", "Hi there")
         let res = get("/")
         assert res.status == 200 && res.text_body().contains("<h1>Hi there</h1>")
+        assert res.text_body().contains("Visit number 1.") && get("/").text_body().contains("Visit number 2.")
         assert res.text_body().contains("Say hello to Blood &amp; &lt;friends&gt;")
     }
 }
 
 test "hello escapes the name from the path" {
-    provide { web.Testing, {{PKG}}.App.Live } {
+    provide { web.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
         assert get("/hello/A%20%3Cb%3E").text_body().contains("<h1>Hello, A &lt;b&gt;!</h1>")
     }
 }
 
 test "typed parameters, 404 and 405" {
-    provide { web.Testing, {{PKG}}.App.Live } {
+    provide { web.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
         assert get("/api/add/2/-5").text_body() == "{\"sum\":-3}"
         assert get("/api/add/2/x").status == 404
         assert get("/nope").status == 404
         assert {{PKG}}.App.handle(web.Request.of("POST", "/")).status == 405
+    }
+}
+
+test "files: upload, list, serve" {
+    provide { web.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
+        let up = web.Request.of("PUT", "/files/notes/a.txt")
+        up.headers.set("content-type", "text/plain")
+        up.body = b"hello"
+        assert {{PKG}}.App.handle(up).status == 201
+        let res = get("/files/notes/a.txt")
+        assert res.status == 200 && res.text_body() == "hello" && res.headers.get("content-type") == .Some("text/plain")
+        // The key is one hole after a fixed prefix, so its / is percent-encoded; the route decodes it.
+        assert get("/").text_body().contains("<a href=\"/files/notes%2Fa.txt\">notes/a.txt</a>")
+        assert get("/files/notes%2Fa.txt").text_body() == "hello"
+        assert get("/files/nope").status == 404
     }
 }

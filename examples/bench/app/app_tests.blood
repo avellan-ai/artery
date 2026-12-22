@@ -1,13 +1,13 @@
 namespace bench
 
 test "every route on the test layers" {
-    provide { web.Testing, bench.App.Live } {
+    provide { web.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
         assert bench.App.handle(web.Request.of("GET", "/hello/x")).text_body() == "Hello, x!\n"
         let p = bench.App.handle(web.Request.of("GET", "/page"))
         assert p.status == 200 && p.text_body().contains("<td><a href=\"/items/item-3\">Item &lt;3&gt; &amp; co</a></td><td>121</td>")
-        web.Kv.put("KV", "count", "41")?
+        bench.Counts.put("count", "41")?
         assert bench.App.handle(web.Request.of("GET", "/kv")).text_body() == "count 42, wrote hit-local\n"
-        assert web.Kv.get("KV", "hit-local")? == .Some("42")
+        assert bench.Counts.get("hit-local")? == .Some("42")
         web.D1Control.answer("SELECT id, name, price FROM items WHERE id = ?", [
             web.Row.of(["id", "name", "price"], [web.Value.Int { value: 3 }, web.Value.Text { value: "Item 3" }, web.Value.Int { value: 121 }]),
         ])
@@ -20,7 +20,7 @@ test "every route on the test layers" {
 }
 
 test "a binding failure is a 500 with the reason logged" {
-    provide { web.Testing, bench.App.Live } {
+    provide { web.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
         let r = bench.App.handle(web.Request.of("GET", "/fetch"))
         assert r.status == 500 && r.text_body() == "Internal Server Error\n"
         assert r.log == "binding fetch: no fake reply for https://example.com/"

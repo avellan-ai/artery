@@ -1,0 +1,7 @@
+/// expect: `web.Kv` can only be derived for a service
+namespace web.refusals
+
+@derive(web.Kv) @web.binding("NOTES")
+pub struct web.refusals.Notes {
+    key: str
+}

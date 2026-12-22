@@ -1,0 +1,5 @@
+/// expect: `Notes` declares no operations: list the ones it uses, from web.Kv's: fn get(key: str) -> Option<str> fails { web.BindingError };
+namespace web.refusals
+
+@derive(web.Kv) @web.binding("NOTES")
+pub service web.refusals.Notes {}

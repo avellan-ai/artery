@@ -1,5 +1,6 @@
 /// {{NAME}}: the routes and pages. `{{PKG}}.App` lists the routes; `{{PKG}}.App.Live` does
-/// the work, with what it needs from the Worker (`needs { web.Vars }`) as services.
+/// the work, with what it needs from the Worker as services: `Notes` (a KV namespace),
+/// `Files` (an R2 bucket) and `web.Vars`.
 namespace {{PKG}}
 
 @derive(web.Template)
@@ -16,12 +17,18 @@ pub struct Layout {
 @web.html("""
     <main>
       <h1>{greeting}</h1>
+      <p>Visit number {visits}.</p>
       <ul>{#each names as n}<li><a href="/hello/{n}">Say hello to {n}</a></li>{/each}</ul>
+      <h2>Files</h2>
+      <ul>{#each files as f}<li><a href="/files/{f}">{f}</a></li>{/each}</ul>
+      <p>Add one with <code>curl -T photo.jpg -H 'content-type: image/jpeg' http://localhost:8787/files/photo.jpg</code></p>
     </main>
     """)
 pub struct HomePage {
     greeting: str
+    visits: u64
     names: Vec<str>
+    files: Vec<str>
 }
 
 @derive(web.Template)
@@ -32,22 +39,48 @@ pub struct HelloPage {
     name: str
 }
 
+/// The KV namespace bound as NOTES (cloudflare.config.ts). Declare the operations you use;
+/// `Notes.Live` and `Notes.Memory` are derived.
+@derive(web.Kv) @web.binding("NOTES")
+pub service Notes {
+    fn get(key: str) -> Option<str> fails { web.BindingError };
+    fn put(key: str, value: str) fails { web.BindingError };
+}
+
+/// The R2 bucket bound as FILES.
+@derive(web.R2) @web.binding("FILES")
+pub service Files {
+    fn put(key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
+    fn list(opts: web.R2List) -> web.R2Page fails { web.BindingError };
+    fn serve(req: web.Request, key: str) -> web.Response fails { web.BindingError };
+}
+
 @derive(web.Routes)
 pub service {{PKG}}.App {
     @web.get("/")
-    fn home() -> web.Response
+    fn home() -> web.Response fails { web.BindingError }
 
     @web.get("/hello/{name}")
     fn hello(name: str) -> web.Response
 
     @web.get("/api/add/{a}/{b}")
     fn add(a: i64, b: i64) -> web.Response
+
+    @web.get("/files/{*key}")
+    fn file(req: web.Request, key: str) -> web.Response fails { web.BindingError }
+
+    @web.put("/files/{*key}")
+    fn upload(req: web.Request, key: str) -> web.Response fails { web.BindingError }
 }
 
-pub layer {{PKG}}.App.Live: {{PKG}}.App needs { web.Vars } {
-    fn home() -> web.Response {
+pub layer {{PKG}}.App.Live: {{PKG}}.App needs { Notes, Files, web.Vars } {
+    fn home() -> web.Response fails { web.BindingError } {
         let greeting: str = web.Vars.get("GREETING") ?? "Hello"
-        page("{{NAME}}", web.render(HomePage { greeting, names: ["Ada", "Blood & <friends>"] }))
+        let visits: u64 = (std.num.parse_u64(Notes.get("visits")? ?? "0") ?? 0) + 1
+        Notes.put("visits", "$visits")?
+        let files: Vec<str> = []
+        for o in Files.list(.{})?.objects { files.push(o.key.clone()) }
+        page("{{NAME}}", web.render(HomePage { greeting, visits, names: ["Ada", "Blood & <friends>"], files }))
     }
 
     fn hello(name: str) -> web.Response {
@@ -56,6 +89,16 @@ pub layer {{PKG}}.App.Live: {{PKG}}.App needs { web.Vars } {
 
     fn add(a: i64, b: i64) -> web.Response {
         web.Response.json(200, "{\"sum\":${a + b}}")
+    }
+
+    /// Streams the object from R2 (with ETag, 304 and Range handled), or 404.
+    fn file(req: web.Request, key: str) -> web.Response fails { web.BindingError } {
+        Files.serve(req, key)?
+    }
+
+    fn upload(req: web.Request, key: str) -> web.Response fails { web.BindingError } {
+        let info = Files.put(key, req.body, req.header("content-type") ?? "application/octet-stream")?
+        web.Response.json(201, "{\"key\":\"${info.key}\",\"size\":${info.size},\"etag\":\"${info.etag}\"}")
     }
 }
 

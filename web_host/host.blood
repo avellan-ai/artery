@@ -8,16 +8,19 @@ namespace web.host
 
 pub extern service web.host.Sys {
     fn kv_get(binding: [u8], key: [u8]) -> i32 = "artery_kv_get";
-    fn kv_put(binding: [u8], key: [u8], value: [u8]) -> i32 = "artery_kv_put";
+    fn kv_put(binding: [u8], key: [u8], value: [u8], ttl: u32, expiration: u32) -> i32 = "artery_kv_put";
     fn kv_delete(binding: [u8], key: [u8]) -> i32 = "artery_kv_delete";
+    fn kv_list(binding: [u8], prefix: [u8], cursor: [u8], limit: u32) -> i32 = "artery_kv_list";
     fn var(name: [u8]) -> i32 = "artery_var";
     fn take(mut out: [u8]) -> i32 = "artery_take";
     fn pending() -> i32 = "artery_pending";
     fn d1(binding: [u8], sql: [u8], params: [u8], rows: u32) -> i32 = "artery_d1";
     fn fetch(req: [u8]) -> i32 = "artery_fetch";
     fn r2_get(binding: [u8], key: [u8]) -> i32 = "artery_r2_get";
+    fn r2_head(binding: [u8], key: [u8]) -> i32 = "artery_r2_head";
     fn r2_put(binding: [u8], key: [u8], body: [u8], content_type: [u8]) -> i32 = "artery_r2_put";
     fn r2_delete(binding: [u8], key: [u8]) -> i32 = "artery_r2_delete";
+    fn r2_list(binding: [u8], prefix: [u8], cursor: [u8], delimiter: [u8], limit: u32) -> i32 = "artery_r2_list";
     fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
     fn log(level: u32, line: [u8]) = "artery_log";
 }
@@ -45,7 +48,12 @@ priv fn failed(binding: str, n: i32) -> web.BindingError needs { web.host.Sys } 
     web.BindingError { binding: binding.clone(), reason }
 }
 
-pub layer web.Kv.Live: web.Kv needs { web.host.Sys } {
+/// A u64 option as the u32 the import takes (KV's times fit until 2106).
+priv fn small(n: u64) -> u32 {
+    if n > 4294967295 { 4294967295u32 } else { n.to_u32() }
+}
+
+pub layer web.KvHost.Live: web.KvHost needs { web.host.Sys } {
     fn get(binding: str, key: str) -> Option<str> fails { web.BindingError } {
         let n: i32 = web.host.Sys.kv_get(binding, key)
         if n == -1 { return .None }
@@ -53,12 +61,22 @@ pub layer web.Kv.Live: web.Kv needs { web.host.Sys } {
         .Some(taken(n))
     }
     fn put(binding: str, key: str, value: str) fails { web.BindingError } {
-        let n: i32 = web.host.Sys.kv_put(binding, key, value)
+        let n: i32 = web.host.Sys.kv_put(binding, key, value, 0, 0)
+        if n < 0 { fail failed(binding, n) }
+    }
+    fn put_with(binding: str, key: str, value: str, opts: web.KvPut) fails { web.BindingError } {
+        let n: i32 = web.host.Sys.kv_put(binding, key, value, small(opts.expiration_ttl), small(opts.expiration))
         if n < 0 { fail failed(binding, n) }
     }
     fn delete(binding: str, key: str) fails { web.BindingError } {
         let n: i32 = web.host.Sys.kv_delete(binding, key)
         if n < 0 { fail failed(binding, n) }
+    }
+    fn list(binding: str, opts: web.KvList) -> web.KvPage fails { web.BindingError } {
+        let n: i32 = web.host.Sys.kv_list(binding, opts.prefix, opts.cursor, small(opts.limit))
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_kv_page(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
     }
 }
 
@@ -70,7 +88,7 @@ pub layer web.Vars.Live: web.Vars needs { web.host.Sys } {
     }
 }
 
-pub layer web.D1.Live: web.D1 needs { web.host.Sys } {
+pub layer web.D1Host.Live: web.D1Host needs { web.host.Sys } {
     fn query(binding: str, sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError } {
         let n: i32 = web.host.Sys.d1(binding, sql, web.encode_values(params).view_of(), 1)
         if n < 0 { fail failed(binding, n) }
@@ -94,7 +112,7 @@ pub layer web.Fetch.Live: web.Fetch needs { web.host.Sys } {
     }
 }
 
-pub layer web.R2.Live: web.R2 needs { web.host.Sys } {
+pub layer web.R2Host.Live: web.R2Host needs { web.host.Sys } {
     fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError } {
         let n: i32 = web.host.Sys.r2_get(binding, key)
         if n == -1 { return .None }
@@ -102,18 +120,41 @@ pub layer web.R2.Live: web.R2 needs { web.host.Sys } {
         let bytes: Vec<u8> = taken_bytes(n)
         .Some(try { web.decode_object(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) })
     }
-    fn put(binding: str, key: str, body: [u8], content_type: str) fails { web.BindingError } {
+    fn put(binding: str, key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError } {
         let n: i32 = web.host.Sys.r2_put(binding, key, body, content_type)
         if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_object_info(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
+    }
+    fn head(binding: str, key: str) -> Option<web.ObjectInfo> fails { web.BindingError } {
+        let n: i32 = web.host.Sys.r2_head(binding, key)
+        if n == -1 { return .None }
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        .Some(try { web.decode_object_info(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) })
     }
     fn delete(binding: str, key: str) fails { web.BindingError } {
         let n: i32 = web.host.Sys.r2_delete(binding, key)
         if n < 0 { fail failed(binding, n) }
     }
+    fn list(binding: str, opts: web.R2List) -> web.R2Page fails { web.BindingError } {
+        let n: i32 = web.host.Sys.r2_list(binding, opts.prefix, opts.cursor, opts.delimiter, small(opts.limit))
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_r2_page(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
+    }
+    /// A marker the shim fills in from R2 after the handler returns, so the body never enters
+    /// the module.
+    fn serve(binding: str, req: web.Request, key: str) -> web.Response fails { web.BindingError } {
+        let _ = req
+        web.r2_serve_marker(binding, key)
+    }
 }
 
-/// Every binding's Worker layer, for the module's entry: `provide { web.host.Worker, my.App.Live }`.
-pub bundle web.host.Worker = { web.host.Sys, web.Kv.Live, web.Vars.Live, web.D1.Live, web.Fetch.Live, web.R2.Live }
+/// The Worker's host layers, for the module's entry. The app's own binding services' `.Live`
+/// layers sit beside it: `provide { web.host.Worker, my.Notes.Live, my.App.Live }` (the
+/// generated entry writes this).
+pub bundle web.host.Worker = { web.host.Sys, web.KvHost.Live, web.R2Host.Live, web.D1Host.Live, web.Vars.Live, web.Fetch.Live }
 
 /// The request the shim passed to the export.
 pub fn web.host.request(bytes: [u8]) -> web.Request {

@@ -40,7 +40,13 @@ pub service web.RtApp {
     fn file(rest: str) -> str
 }
 
-pub layer web.RtApp.Test: web.RtApp needs { web.Kv } {
+@derive(web.Kv) @web.binding("ITEMS")
+pub service web.RtItems {
+    fn get(key: str) -> Option<str> fails { web.BindingError };
+    fn put(key: str, value: str) fails { web.BindingError };
+}
+
+pub layer web.RtApp.Test: web.RtApp needs { web.RtItems } {
     fn home() -> web.Response { web.Response.text(200, "home\n") }
     fn hello(name: str) -> str { "hello $name" }
     fn item(id: u64) -> web.RtItem fails { web.RtGone } {
@@ -48,7 +54,7 @@ pub layer web.RtApp.Test: web.RtApp needs { web.Kv } {
         web.RtItem { id }
     }
     fn add(req: web.Request) -> web.Response fails { web.BindingError } {
-        web.Kv.put("ITEMS", "last", req.form("name") ?? "")?
+        web.RtItems.put("last", req.form("name") ?? "")?
         web.Response.redirect("/")
     }
     fn remove(id: u64, req: web.Request) -> web.Response {
@@ -63,7 +69,7 @@ priv fn rt(method: str, path: str) -> web.Response needs { web.RtApp } {
 }
 
 test "routes: dispatch, typed params, results" {
-    provide { web.Kv.Memory, web.RtApp.Test } {
+    provide { web.Testing, web.RtItems.Memory, web.RtApp.Test } {
         assert rt("GET", "/").text_body() == "home\n"
         let h = rt("GET", "/hello/Ann%20B")
         assert h.status == 200 && h.text_body() == "hello Ann B"
@@ -77,18 +83,18 @@ test "routes: dispatch, typed params, results" {
 }
 
 test "routes: failures answer with web.Fail" {
-    provide { web.Kv.Memory, web.RtApp.Test } {
+    provide { web.Testing, web.RtItems.Memory, web.RtApp.Test } {
         let g = rt("GET", "/items/7")
         assert g.status == 410 && g.text_body() == "gone: seven\n"
         let req = web.Request { method: "POST", url: "http://localhost/items", body: b"name=x" }
         let a = web.RtApp.handle(req)
         assert a.status == 303
-        assert web.Kv.get("ITEMS", "last")? == .Some("x")
+        assert web.RtItems.get("last")? == .Some("x")
     }
 }
 
 test "routes: 404, 405 and HEAD" {
-    provide { web.Kv.Memory, web.RtApp.Test } {
+    provide { web.Testing, web.RtItems.Memory, web.RtApp.Test } {
         assert rt("GET", "/nope").status == 404
         assert rt("GET", "/items/abc").status == 404
         let m = rt("PUT", "/items/3")

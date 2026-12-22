@@ -85,6 +85,62 @@ function encodeRun(changes, last) {
   return b;
 }
 
+// R2 object info (web/r2.blood): key, etag, content type, size (u64), uploaded (u64 ms).
+const u64 = (n) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), true); return b; };
+function encodeInfo(o) {
+  return concat([lstr(o.key), lstr(o.etag ?? ""), lstr(o.httpMetadata?.contentType ?? "application/octet-stream"), u64(o.size ?? 0), u64(o.uploaded ? o.uploaded.getTime() : 0)]);
+}
+
+// R2 serve (web.r2_serve_marker): the module answered with a marker instead of a body; the
+// object streams from R2 into the response without passing through the module. R2 handles
+// If-None-Match etc. (onlyIf) and Range from the request's own headers, as cgull's shim does.
+async function serveR2(request, out, env) {
+  const headers = new Headers(out.headers);
+  const bucket = headers.get("x-artery-r2-bucket"), key = decodeURIComponent(headers.get("x-artery-r2-key") ?? "");
+  headers.delete("x-artery-r2-bucket");
+  headers.delete("x-artery-r2-key");
+  const b = env?.[bucket];
+  if (!b || typeof b.head !== "function") {
+    console.error(`artery: no R2 bucket bound as ${bucket}`);
+    return new Response("Internal Server Error\n", { status: 500 });
+  }
+  let obj;
+  try {
+    obj = await b.get(key, { onlyIf: request.headers, range: request.headers });
+  } catch (e) {
+    const msg = String(e?.message ?? e);
+    if (/range/i.test(msg)) {
+      const h = await b.head(key).catch(() => null);
+      return new Response(null, { status: 416, headers: h ? { "Content-Range": `bytes */${h.size}` } : {} });
+    }
+    console.error(`artery: R2 ${bucket} get ${key}: ${msg}`);
+    return new Response("Internal Server Error\n", { status: 500 });
+  }
+  if (!obj) return new Response("Not Found\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  obj.writeHttpMetadata(headers);
+  headers.set("ETag", obj.httpEtag);
+  headers.set("Accept-Ranges", "bytes");
+  if (!("body" in obj) || !obj.body) return new Response(null, { status: 304, headers });
+  let status = 200;
+  // A range that starts past the end is 416 (Miniflare clamps it instead of refusing).
+  const asked = /^\s*bytes=\s*(\d+)\s*-/.exec(request.headers.get("range") ?? "");
+  if (asked && Number(asked[1]) >= obj.size) {
+    obj.body.cancel?.();
+    return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${obj.size}` } });
+  }
+  if (obj.range && request.headers.has("range")) {
+    const offset = obj.range.offset ?? (obj.range.suffix != null ? Math.max(0, obj.size - obj.range.suffix) : 0);
+    const length = obj.range.length ?? (obj.range.suffix != null ? Math.min(obj.range.suffix, obj.size) : obj.size - offset);
+    status = 206;
+    headers.set("Content-Range", `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+    headers.set("Content-Length", String(length));
+  } else {
+    headers.set("Content-Length", String(obj.size));
+  }
+  if (request.method === "HEAD") { obj.body.cancel?.(); return new Response(null, { status, headers }); }
+  return new Response(obj.body, { status, headers });
+}
+
 // The request format of web/wire.blood, for outgoing fetches.
 function decodeRequest(b) {
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
@@ -128,15 +184,32 @@ export function blood(module, options = {}) {
           return v === null ? -1 : hold(v);
         } catch (e) { return failKv(name, e); }
       }),
-      artery_kv_put: new WebAssembly.Suspending(async (bp, bn, kp, kn, vp, vn) => {
+      artery_kv_put: new WebAssembly.Suspending(async (bp, bn, kp, kn, vp, vn, ttl, exp) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
-        try { await ns.put(text(kp, kn), text(vp, vn)); return 0; } catch (e) { return failKv(name, e); }
+        const opts = {};
+        if (ttl >>> 0) opts.expirationTtl = ttl >>> 0;
+        if (exp >>> 0) opts.expiration = exp >>> 0;
+        try { await ns.put(text(kp, kn), text(vp, vn), opts); return 0; } catch (e) { return failKv(name, e); }
       }),
       artery_kv_delete: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
         try { await ns.delete(text(kp, kn)); return 0; } catch (e) { return failKv(name, e); }
+      }),
+      // A page: complete (u8), cursor, key count, keys.
+      artery_kv_list: new WebAssembly.Suspending(async (bp, bn, pp, pn, cp, cn, limit) => {
+        const name = text(bp, bn), ns = kv(name);
+        if (!ns) return failKv(name);
+        const opts = {};
+        const prefix = text(pp, pn), cursor = text(cp, cn);
+        if (prefix) opts.prefix = prefix;
+        if (cursor) opts.cursor = cursor;
+        if (limit >>> 0) opts.limit = limit >>> 0;
+        try {
+          const r = await ns.list(opts);
+          return hold(concat([new Uint8Array([r.list_complete ? 1 : 0]), lstr(r.cursor ?? ""), u32(r.keys.length), ...r.keys.map((k) => lstr(k.name))]));
+        } catch (e) { return failKv(name, e); }
       }),
       artery_var: (np, nn) => {
         const v = ctx.env?.[text(np, nn)];
@@ -169,18 +242,45 @@ export function blood(module, options = {}) {
         try {
           const o = await b.get(text(kp, kn));
           if (o === null) return -1;
-          return hold(concat([lstr(o.httpMetadata?.contentType ?? "application/octet-stream"), lbytes(new Uint8Array(await o.arrayBuffer()))]));
+          return hold(concat([encodeInfo(o), lbytes(new Uint8Array(await o.arrayBuffer()))]));
+        } catch (e) { return failR2(name, e); }
+      }),
+      artery_r2_head: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+        const name = text(bp, bn), b = r2(name);
+        if (!b) return failR2(name);
+        try {
+          const o = await b.head(text(kp, kn));
+          return o === null ? -1 : hold(encodeInfo(o));
         } catch (e) { return failR2(name, e); }
       }),
       artery_r2_put: new WebAssembly.Suspending(async (bp, bn, kp, kn, vp, vn, cp, cn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
-        try { await b.put(text(kp, kn), read(vp, vn), { httpMetadata: { contentType: text(cp, cn) } }); return 0; } catch (e) { return failR2(name, e); }
+        try {
+          const o = await b.put(text(kp, kn), read(vp, vn), { httpMetadata: { contentType: text(cp, cn) } });
+          return hold(encodeInfo(o));
+        } catch (e) { return failR2(name, e); }
       }),
       artery_r2_delete: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         try { await b.delete(text(kp, kn)); return 0; } catch (e) { return failR2(name, e); }
+      }),
+      // A page: truncated (u8), cursor, object count, infos, prefix count, prefixes.
+      artery_r2_list: new WebAssembly.Suspending(async (bp, bn, pp, pn, cp, cn, dp, dn, limit) => {
+        const name = text(bp, bn), b = r2(name);
+        if (!b) return failR2(name);
+        const opts = { include: ["httpMetadata"] };
+        const prefix = text(pp, pn), cursor = text(cp, cn), delimiter = text(dp, dn);
+        if (prefix) opts.prefix = prefix;
+        if (cursor) opts.cursor = cursor;
+        if (delimiter) opts.delimiter = delimiter;
+        if (limit >>> 0) opts.limit = limit >>> 0;
+        try {
+          const r = await b.list(opts);
+          const prefixes = r.delimitedPrefixes ?? [];
+          return hold(concat([new Uint8Array([r.truncated ? 1 : 0]), lstr(r.truncated ? r.cursor ?? "" : ""), u32(r.objects.length), ...r.objects.map(encodeInfo), u32(prefixes.length), ...prefixes.map(lstr)]));
+        } catch (e) { return failR2(name, e); }
       }),
       artery_pending: () => (ctx.pending ? ctx.pending.length : 0),
       artery_take: (p, n) => {
@@ -243,6 +343,7 @@ export function blood(module, options = {}) {
     it.ctx.out = null;
     if (ok && reuse && pool.length < POOL_MAX && it.inst.exports.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
     if (!ok) return new Response("Internal Server Error\n", { status: 500 });
+    if (out.headers.has("x-artery-r2-bucket")) return serveR2(request, out, env);
     const noBody = request.method === "HEAD" || out.status === 204 || out.status === 304;
     return new Response(noBody ? null : out.body, { status: out.status, headers: out.headers });
   };

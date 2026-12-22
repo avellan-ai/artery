@@ -1,11 +1,11 @@
 /// `web_host`: the Worker side of `web`. Its extern service is the module's imports from the
-/// JavaScript shim (`env.artery_*`), and its `.Live` layers implement `web.Kv` and `web.Vars` over
+/// JavaScript shim (`env.artery_*`), and its `.Live` layers implement the binding host services over
 /// them. Wasm only: the Worker package that exports `artery_handle` links with `--allow-undefined`
 /// so the shim fills these imports.
 Package {
     name: "web_host"
     deps: [Dep { name: "web" }]
     ffi: Ffi {
-        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_r2_get", "artery_r2_put", "artery_r2_delete", "artery_respond", "artery_log"]
+        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_log"]
     }
 }

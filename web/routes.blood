@@ -11,7 +11,7 @@
 ///         fn add(req: web.Request) -> web.Response fails { web.BindingError }
 ///     }
 ///
-///     pub layer notes.App.Live: notes.App needs { web.Kv } { .. }
+///     pub layer notes.App.Live: notes.App needs { Notes } { .. }
 ///
 /// It writes `fn notes.App.handle(req: web.Request) -> web.Response needs { notes.App }`, which
 /// tries the routes in order: method (HEAD runs GET routes), then path, then typed parameters

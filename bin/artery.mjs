@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = fs.realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
@@ -78,10 +78,107 @@ function sync(from, to) {
 	for (const f of want) writeIfChanged(path.join(to, f), fs.readFileSync(path.join(from, f), "utf8"));
 }
 
+// --- Binding services ---------------------------------------------------------------
+
+const KINDS = { Kv: { type: "kv", what: "KV namespace", a: "a KV namespace", cf: 'bindings.kv({ id: "<namespace id>" })', wrangler: "kv_namespaces" },
+	R2: { type: "r2", what: "R2 bucket", a: "an R2 bucket", cf: 'bindings.r2({ name: "<bucket>" })', wrangler: "r2_buckets" },
+	D1: { type: "d1", what: "D1 database", a: "a D1 database", cf: 'bindings.d1({ name: "<db>", id: "<database id>" })', wrangler: "d1_databases" } };
+
+// Every `@derive(web.Kv|R2|D1) @web.binding("NAME") pub service X` in app/ (tests aside), as
+// { service: "pkg.X", kind: "Kv", binding: "NAME", file }. A plain scan of the source, which
+// the compiler double-checks: a wrong guess here is a build error, not a silent gap.
+function bindingServices(root) {
+	const appDir = path.join(root, "app");
+	const out = [];
+	for (const rel of fs.readdirSync(appDir, { recursive: true }).sort()) {
+		if (!rel.endsWith(".blood") || rel.endsWith("_tests.blood") || path.basename(rel) === "package.blood") continue;
+		const text = fs.readFileSync(path.join(appDir, rel), "utf8").replace(/\/\/[^\n]*/g, "");
+		const ns = /^\s*namespace\s+([\w.]+)/m.exec(text)?.[1] ?? "";
+		const item = /((?:@[\w.]+(?:\([^)]*\))?\s*)+)(?:pub\s+|priv\s+)?service\s+([A-Za-z_][\w.]*)/g;
+		for (let m; (m = item.exec(text)); ) {
+			const attrs = m[1];
+			const kind = /@derive\(([^)]*)\)/.exec(attrs)?.[1].split(",").map((x) => x.trim()).map((x) => /^web\.(Kv|R2|D1)$/.exec(x)?.[1]).find(Boolean);
+			if (!kind) continue;
+			const binding = /@web\.binding\(\s*(?:name\s*:\s*)?"([^"]*)"\s*\)/.exec(attrs)?.[1];
+			if (binding === undefined) continue; // the compiler says what's missing
+			const service = m[2].includes(".") || !ns ? m[2] : `${ns}.${m[2]}`;
+			out.push({ service, kind, binding, file: path.join("app", rel) });
+		}
+	}
+	return out;
+}
+
+// The Worker's KV, R2 and D1 bindings by name ({ NAME: "kv" | "r2" | "d1" }) from
+// cloudflare.config.{ts,mts,js,mjs} or wrangler.{json,jsonc,toml}, or null if there's no config.
+async function configBindings(root) {
+	for (const f of ["cloudflare.config.ts", "cloudflare.config.mts", "cloudflare.config.js", "cloudflare.config.mjs"]) {
+		const file = path.join(root, f);
+		if (!fs.existsSync(file)) continue;
+		let mod;
+		try { mod = await import(`${pathToFileURL(file).href}?t=${fs.statSync(file).mtimeMs}`); }
+		catch (e) { console.error(`artery: couldn't load ${f} to check bindings (${e.message}); skipping the check`); return null; }
+		const cfg = typeof mod.default === "function" ? await mod.default() : mod.default;
+		const env = cfg?.worker?.env ?? cfg?.env ?? {};
+		const got = {};
+		for (const [k, v] of Object.entries(env)) if (v && typeof v === "object" && typeof v.type === "string") got[k] = v.type;
+		return { file: f, bindings: got };
+	}
+	for (const f of ["wrangler.json", "wrangler.jsonc", "wrangler.toml"]) {
+		const file = path.join(root, f);
+		if (!fs.existsSync(file)) continue;
+		const text = fs.readFileSync(file, "utf8");
+		const got = {};
+		if (f.endsWith(".toml")) {
+			let table = "";
+			for (const line of text.split("\n")) {
+				const t = /^\s*\[\[\s*([\w.]+)\s*\]\]/.exec(line);
+				if (t) { table = t[1]; continue; }
+				if (/^\s*\[/.test(line)) { table = ""; continue; }
+				const b = /^\s*binding\s*=\s*"([^"]+)"/.exec(line);
+				for (const k of Object.values(KINDS)) if (b && table === k.wrangler) got[b[1]] = k.type;
+			}
+		} else {
+			let cfg;
+			try { cfg = JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, str) => str ?? "").replace(/,(\s*[}\]])/g, "$1")); }
+			catch (e) { console.error(`artery: couldn't parse ${f} to check bindings (${e.message}); skipping the check`); return null; }
+			for (const k of Object.values(KINDS)) for (const b of cfg[k.wrangler] ?? []) if (b?.binding) got[b.binding] = k.type;
+		}
+		return { file: f, bindings: got };
+	}
+	return null;
+}
+
+// Each binding service's name must be a binding of its kind in the Worker's config.
+async function checkBindings(root, services) {
+	if (!services.length) return;
+	const cfg = await configBindings(root);
+	if (!cfg) { console.error("artery: no cloudflare.config.ts or wrangler config found; not checking binding names"); return; }
+	const problems = [];
+	for (const s of services) {
+		const k = KINDS[s.kind];
+		const have = cfg.bindings[s.binding];
+		if (have === k.type) continue;
+		const where = `${s.file}: ${s.service} is @web.binding("${s.binding}"), ${k.a}`;
+		if (have) {
+			const other = Object.values(KINDS).find((x) => x.type === have)?.a ?? `a "${have}" binding`;
+			problems.push(`${where}, but ${s.binding} in ${cfg.file} is ${other}`);
+		} else {
+			const near = Object.keys(cfg.bindings).filter((n) => cfg.bindings[n] === k.type);
+			const hint = cfg.file.startsWith("cloudflare.config") ? `add ${s.binding}: ${k.cf} to worker.env`
+				: cfg.file.endsWith(".toml") ? `add a [[${k.wrangler}]] with binding = "${s.binding}"`
+				: `add { "binding": "${s.binding}", ... } to ${k.wrangler}`;
+			problems.push(`${where}, but ${cfg.file} has no ${s.binding} binding (${hint}${near.length ? `; its ${k.what}s: ${near.join(", ")}` : ""})`);
+		}
+	}
+	if (problems.length) die(`binding names don't match ${cfg.file}:\n  ${problems.join("\n  ")}`);
+}
+
 // .artery/web and .artery/web_host are copies of this checkout's; .artery/worker is the wasm
 // entry, a package of its own because its link flags (--allow-undefined) would break native tests.
 function prepare(root) {
 	const c = config(root);
+	c.services = bindingServices(root);
+	const live = c.services.map((x) => `${x.service}.Live, `).join("");
 	const dir = path.join(root, ".artery");
 	fs.mkdirSync(dir, { recursive: true });
 	for (const p of ["web", "web_host"]) {
@@ -102,12 +199,13 @@ Package {
     }
 }
 `);
-	writeIfChanged(path.join(dir, "worker", "worker.blood"), `/// Written by artery: each request goes to ${c.app}.handle with the Worker's layers.
+	writeIfChanged(path.join(dir, "worker", "worker.blood"), `/// Written by artery: each request goes to ${c.app}.handle with the Worker's layers
+/// (the host's, and the .Live layer of every binding service in app/).
 namespace ${c.package}.worker
 
 @export("artery_handle")
 pub fn artery_handle(req: [u8]) -> u32 {
-    provide { web.host.Worker, ${c.layer} } {
+    provide { web.host.Worker, ${live}${c.layer} } {
         web.host.respond(${c.app}.handle(web.host.request(req)))
     }
     0
@@ -127,8 +225,9 @@ export default {
 };
 `;
 
-function build(root, { debug = false, quiet = false } = {}) {
+async function build(root, { debug = false, quiet = false } = {}) {
 	const c = prepare(root);
+	await checkBindings(root, c.services);
 	const out = path.join(root, "build");
 	fs.mkdirSync(out, { recursive: true });
 	const wasm = path.join(out, "app.wasm");
@@ -192,22 +291,22 @@ function runCf(root, cmd, args) {
 // cf dev serves build/worker.js and reloads when it or the wasm changes; this rebuilds them
 // when anything in app/ changes (a failed build leaves the last good one running).
 async function dev(root, args) {
-	const built = build(root);
+	const built = await build(root);
 	console.error(`artery: built build/app.wasm (${built.size} bytes)`);
 	const child = spawn(cfBin(root), ["dev", ...args], { cwd: root, stdio: "inherit", env: toolEnv() });
 	let timer = null, running = false, again = false;
-	const rebuild = () => {
+	const rebuild = async () => {
 		if (running) { again = true; return; }
 		running = true;
 		try {
-			const b = build(root, { quiet: true });
+			const b = await build(root, { quiet: true });
 			console.error(`artery: rebuilt (${b.size} bytes)`);
 		} catch (e) {
 			if (!(e instanceof ArteryError)) throw e;
 			console.error(`artery: ${e.message}; still serving the last good build`);
 		}
 		running = false;
-		if (again) { again = false; rebuild(); }
+		if (again) { again = false; await rebuild(); }
 	};
 	// Polling, not fs.watch: editors that save by renaming a new file into place (vim, sed -i)
 	// can leave a recursive inotify watch looking at the old file.
@@ -240,7 +339,7 @@ try {
 			break;
 		case "build": {
 			const root = projectRoot();
-			const b = build(root, { debug: args.includes("--debug") });
+			const b = await build(root, { debug: args.includes("--debug") });
 			console.error(`artery: built ${path.relative(process.cwd(), b.wasm) || b.wasm} (${b.size} bytes)`);
 			break;
 		}
@@ -255,7 +354,7 @@ try {
 			break;
 		case "deploy": {
 			const root = projectRoot();
-			build(root);
+			await build(root);
 			process.exitCode = runCf(root, "deploy", args);
 			break;
 		}

@@ -1,0 +1,21 @@
+{
+	"name": "{{NAME}}",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "artery dev",
+		"build": "artery build",
+		"test": "artery test",
+		"deploy": "artery deploy"
+	},
+	"artery": {
+		"package": "{{PKG}}",
+		"app": "{{PKG}}.App",
+		"layer": "{{PKG}}.App.Live"
+	},
+	"devDependencies": {
+		"artery": "{{ARTERY_DEP}}",
+		"cf": "^1.2.0",
+		"wrangler": "^4.177.0"
+	}
+}

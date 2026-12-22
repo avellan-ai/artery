@@ -1,0 +1,64 @@
+/// {{NAME}}: the routes and pages. `{{PKG}}.App` lists the routes; `{{PKG}}.App.Live` does
+/// the work, with what it needs from the Worker (`needs { web.Vars }`) as services.
+namespace {{PKG}}
+
+@derive(web.Template)
+@web.html("""
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{content}</body></html>
+    """)
+pub struct Layout {
+    title: str
+    content: web.SafeHtml
+}
+
+@derive(web.Template)
+@web.html("""
+    <main>
+      <h1>{greeting}</h1>
+      <ul>{#each names as n}<li><a href="/hello/{n}">Say hello to {n}</a></li>{/each}</ul>
+    </main>
+    """)
+pub struct HomePage {
+    greeting: str
+    names: Vec<str>
+}
+
+@derive(web.Template)
+@web.html("""
+    <main><h1>Hello, {name}!</h1><p><a href="/">Back</a></p></main>
+    """)
+pub struct HelloPage {
+    name: str
+}
+
+@derive(web.Routes)
+pub service {{PKG}}.App {
+    @web.get("/")
+    fn home() -> web.Response
+
+    @web.get("/hello/{name}")
+    fn hello(name: str) -> web.Response
+
+    @web.get("/api/add/{a}/{b}")
+    fn add(a: i64, b: i64) -> web.Response
+}
+
+pub layer {{PKG}}.App.Live: {{PKG}}.App needs { web.Vars } {
+    fn home() -> web.Response {
+        let greeting: str = web.Vars.get("GREETING") ?? "Hello"
+        page("{{NAME}}", web.render(HomePage { greeting, names: ["Ada", "Blood & <friends>"] }))
+    }
+
+    fn hello(name: str) -> web.Response {
+        page("Hello", web.render(HelloPage { name: name.clone() }))
+    }
+
+    fn add(a: i64, b: i64) -> web.Response {
+        web.Response.json(200, "{\"sum\":${a + b}}")
+    }
+}
+
+priv fn page(title: str, move content: web.SafeHtml) -> web.Response {
+    web.Response.html(200, web.render(Layout { title: title.clone(), content }))
+}

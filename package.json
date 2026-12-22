@@ -1,7 +1,12 @@
 {
   "name": "artery",
+  "version": "0.1.0",
+  "description": "Cloudflare Workers in Blood",
   "private": true,
   "type": "module",
+  "bin": {
+    "artery": "bin/artery.mjs"
+  },
   "volta": {
     "node": "24.23.0"
   },

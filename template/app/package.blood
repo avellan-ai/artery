@@ -1,0 +1,5 @@
+/// {{NAME}}: an Artery app. `artery test` runs its tests natively; `artery build` makes the Worker.
+Package {
+    name: "{{PKG}}"
+    deps: [Dep { name: "web" }]
+}

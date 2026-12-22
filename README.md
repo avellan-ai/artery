@@ -50,8 +50,9 @@ npx artery dev       # cf dev on local workerd; rebuilds when app/ changes
 npx artery deploy    # build, then cf deploy
 ```
 
-Bindings go in the app's `cloudflare.config.ts` and are read by name from Blood
-(`artery.Kv.get("KV", key)`, `artery.D1.query("DB", sql, params)`, `artery.R2.get("FILES", key)`).
+Bindings go in the app's `cloudflare.config.ts`; each is a service in `app/` named after it
+(`@derive(artery.Kv) @artery.binding("KV") pub service Counts { .. }`), and `artery build` checks
+the two agree.
 
 ## This repo
 

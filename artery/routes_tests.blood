@@ -114,3 +114,33 @@ test "routes: path patterns" {
         assert refused
     }
 }
+
+test "route_info names the route a request takes, and whether it sees the request" {
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/")) == 2
+    assert artery.RtApp.route_info(artery.Request.of("HEAD", "/")) == 2
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/hello/ada")) == 4
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/items/3")) == 6
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/items/abc")) == 0
+    assert artery.RtApp.route_info(artery.Request.of("POST", "/items")) == 9
+    assert artery.RtApp.route_info(artery.Request.of("DELETE", "/items/3")) == 11
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/temp/-4")) == 12
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/files/a/b.txt")) == 14
+    assert artery.RtApp.route_info(artery.Request.of("GET", "/nope")) == 0
+    assert artery.RtApp.route_info(artery.Request.of("PUT", "/items")) == 0
+}
+
+test "route_hit agrees with match_path on near misses" {
+    let cases: Vec<(str, str, bool)> = [
+        ("/", "/", true), ("/", "/x", false), ("/page", "/page", true), ("/page", "/page/", false),
+        ("/page", "/pages", false), ("/hello/{name}", "/hello/ada", true), ("/hello/{name}", "/hello/", false),
+        ("/hello/{name}", "/hello/a/b", false), ("/hello/{name}", "/hell/ada", false),
+        ("/items/{id}/edit", "/items/3/edit", true), ("/items/{id}/edit", "/items/3/view", false),
+        ("/files/{*rest}", "/files/a/b/c", true), ("/files/{*rest}", "/files", true), ("/files/*", "/files/x/y", true), ("/files/*", "/files", true), ("/files/{*rest}", "/filesx", false),
+        ("/{a}/{b}", "/x/y", true), ("/{a}/{b}", "/x", false),
+    ]
+    for c in cases {
+        let req = artery.Request.of("GET", c.1)
+        assert artery.route_hit(req, "GET", c.0) == c.2
+        assert (artery.match_path(c.0, c.1) is .Some(_)) == c.2
+    }
+}

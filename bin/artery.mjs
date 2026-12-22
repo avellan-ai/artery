@@ -15,7 +15,7 @@ const USAGE = `artery ${VERSION}: Cloudflare Workers in Blood
 
 Usage:
   artery new <dir>       Make a new app
-  artery build [--debug] Build build/app.wasm and build/worker.js
+  artery build [--debug] Build build/app.wasm (--debug keeps function names, for profiles) and build/worker.js
   artery test [args]     Run the app's tests natively (blood test)
   artery dev [args]      Build, run cf dev, rebuild when app/ changes
   artery deploy [args]   Build, then cf deploy
@@ -194,7 +194,7 @@ Package {
         Dep { name: "${c.package}" }
     ]
     ffi: Ffi {
-        symbols: ["artery_handle"]
+        symbols: ["artery_handle", "artery_route"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }
@@ -209,6 +209,13 @@ pub fn artery_handle(req: [u8]) -> u32 {
         artery.host.respond(${c.app}.handle(artery.host.request(req)))
     }
     0
+}
+
+/// Which route a request would take, before the shim hands over its headers and body
+/// (${c.app}.route_info). Pure: no host calls.
+@export("artery_route")
+pub fn artery_route(req: [u8]) -> u32 {
+    ${c.app}.route_info(artery.host.request(req)).to_u32()
 }
 `);
 	return c;
@@ -233,7 +240,7 @@ async function build(root, { debug = false, quiet = false } = {}) {
 	const wasm = path.join(out, "app.wasm");
 	const tmp = `${wasm}.${process.pid}.tmp`;
 	const args = ["build", `${c.package}_worker`, "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", tmp];
-	if (debug) args.push("--debug");
+	if (debug) args.push("--symbols");
 	const r = blood(args, root, { quiet });
 	if (r.status !== 0) {
 		fs.rmSync(tmp, { force: true });

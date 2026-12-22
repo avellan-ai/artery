@@ -43,7 +43,7 @@ pub trait delete {}
 /// A service whose operations are routes; see the namespace doc above.
 @deriver(
     artery.derive_routes,
-    outputs: ["fn {T}.handle"],
+    outputs: ["fn {T}.handle", "fn {T}.route_info"],
     uses: [
         artery.get, artery.post, artery.put, artery.patch, artery.delete,
         artery.Request, artery.Response, artery.SafeHtml, artery.Params,
@@ -173,7 +173,7 @@ priv fn attr_path(op: str, args: Vec<std.meta.AttrArg>) -> str fails { std.meta.
 
 priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan fails { std.meta.Refused } {
     let name: str = op.sig.name.clone()
-    if name == "handle" { fail rrefuse(name, "an operation named `handle` would collide with the generated dispatcher") }
+    if name == "handle" || name == "route_info" { fail rrefuse(name, "an operation named `$name` would collide with the generated dispatcher") }
     let method: str = ""
     let pattern: str = ""
     for a in op.attrs {
@@ -301,6 +301,37 @@ priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target
     std.meta.if_expr(mut b, hit, body, unit)
 }
 
+/// For `{T}.route_info`: `if route_hit(req, M, P) { let p = route_params(req, P); if <guards> { return code } }`,
+/// the same match as `emit_route` without calling the operation.
+priv fn emit_info(mut b: std.meta.Builder, u: RUses, params_ty: std.meta.Ty, rp: RoutePlan, code: u64) -> std.meta.Expr {
+    let req: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let m: std.meta.Expr = lit(mut b, rp.method)
+    let pat: std.meta.Expr = lit(mut b, rp.pattern)
+    let hit: std.meta.Expr = call(mut b, u.route_hit, [], [std.meta.read_arg(req), std.meta.read_arg(m), std.meta.read_arg(pat)])
+    let req2: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let pat2: std.meta.Expr = lit(mut b, rp.pattern)
+    let params: std.meta.Expr = call(mut b, u.route_params, [], [std.meta.read_arg(req2), std.meta.read_arg(pat2)])
+    let guards: Vec<std.meta.Expr> = []
+    for a in rp.args {
+        if a.kind != ArgKind.U64 && a.kind != ArgKind.I64 { continue }
+        let checker: std.meta.Def = if a.kind == ArgKind.U64 { u.p_is_u64 } else { u.p_is_i64 }
+        let p: std.meta.Expr = std.meta.local(mut b, "route_p")
+        let key: std.meta.Expr = lit(mut b, a.name)
+        guards.push(call(mut b, checker, [], [std.meta.read_arg(p), std.meta.read_arg(key)]))
+    }
+    let v: std.meta.Expr = std.meta.u64_lit(mut b, code)
+    let ret: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: v })
+    let unit: std.meta.Expr = std.meta.unit(mut b)
+    let inner: std.meta.Expr = if guards.len() == 0 { ret } else {
+        let cond: std.meta.Expr = guards[0]
+        for i in 1..guards.len() { cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, guards[i]) }
+        let unit2: std.meta.Expr = std.meta.unit(mut b)
+        std.meta.if_expr(mut b, cond, ret, unit2)
+    }
+    let body: std.meta.Expr = std.meta.let_expr(mut b, "route_p", params_ty, params, inner)
+    std.meta.if_expr(mut b, hit, body, unit)
+}
+
 priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Service { ops, .. } = info.shape else {
@@ -333,7 +364,30 @@ priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         overflow: std.meta.OverflowMode.Default,
         body,
     }
-    std.meta.items(b, [handle])
+    // route_info: which route `req` would take (its 1-based number, shifted left one), plus 1 when
+    // that operation takes the artery.Request; 0 when none would. The Worker's shim asks first,
+    // so it hands the module headers and body only when a route can see them.
+    let istmts: Vec<std.meta.Expr> = []
+    let n: u64 = 0
+    for rp in plans {
+        n += 1
+        let takes: u64 = 0
+        for a in rp.args { if a.kind == ArgKind.Req { takes = 1 } }
+        istmts.push(emit_info(mut b, u, params_ty, rp, (n << 1) | takes))
+    }
+    let zero: std.meta.Expr = std.meta.u64_lit(mut b, 0)
+    let ibody: std.meta.Expr = std.meta.block_tail(mut b, istmts, zero)
+    let u64_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 })
+    let req_ty2: std.meta.Ty = std.meta.named_ty(mut b, u.request)
+    let info_fn = std.meta.Item.Fn {
+        name: "${info.name}.route_info",
+        params: [std.meta.ParamSig { name: "req", ty: req_ty2, convention: std.meta.Convention.Read, attrs: [], refined: .None }],
+        return_type: u64_ty,
+        needs: [],
+        overflow: std.meta.OverflowMode.Default,
+        body: ibody,
+    }
+    std.meta.items(b, [handle, info_fn])
 }
 
 @budget(max_steps: 5000000)

@@ -1,40 +1,78 @@
-// The JavaScript side of a artery Worker. It runs a Blood module built with
+// The JavaScript side of an Artery Worker. It runs a Blood module built with
 // `--target wasm32-unknown-unknown --emit cdylib` that exports `artery_handle(req: [u8]) -> u32`
-// and imports `env.artery_*` (artery_host/host.blood). Each request gets an instance to itself; the
-// instance goes back to a small pool afterwards. Imports that wait on the Worker (KV) are
-// JSPI-suspending, so the export runs through WebAssembly.promising.
+// (and, from the CLI's glue, `artery_route`) and imports `env.artery_*` (artery_host/host.blood).
+// Each request gets an instance to itself; the instance goes back to a small pool afterwards.
+// Imports that wait on the Worker (KV, D1, R2, fetch) are JSPI-suspending, so a route that may
+// wait runs the export through WebAssembly.promising; one known not to wait calls it directly.
+// Costs measured on Cloudflare and workerd are in DESIGN.md ("The Worker side").
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const POOL_MAX = 16;
 const MEMORY_MAX = 16 * 1024 * 1024;
+const WARM_TIMES = 1;
+const SYNC_AFTER = 2;
+const NEVER_SYNC = -1;
+const NEEDS_JSPI = new Error("artery: this request waits on the Worker; running it again under JSPI");
+const RETRY = Symbol("retry under JSPI");
+const EMPTY = new Uint8Array(0);
+const NO_HEADERS = [];
+const WARM_HEADERS = [["accept", "*/*"], ["accept-encoding", "gzip, br"], ["cf-connecting-ip", "192.0.2.1"], ["cf-ray", "0000000000000000"], ["host", "artery.invalid"], ["user-agent", "artery-warm-up"]];
 
-function encodeRequest(method, url, headers, body) {
-  const parts = [];
-  let size = 0;
-  const str = (s) => { const b = enc.encode(s); parts.push(u32(b.length), b); size += 4 + b.length; };
+// The request, in artery/wire.blood's format, written straight into the instance's memory: one
+// allocation sized for the worst case (3 UTF-8 bytes per UTF-16 unit), every string encoded in
+// place. Answers [pointer, allocated size, used size]. This runs on every request, mostly in
+// isolates whose JavaScript isn't optimized yet, so it avoids small allocations.
+function writeRequest(exports, method, url, headers, body) {
+  const hs = [];
+  let size = 16 + 3 * (method.length + url.length) + body.length;
+  for (const [k, v] of headers) { hs.push(k, v); size += 8 + 3 * (k.length + v.length); }
+  const p = exports.blood_alloc(size, 16) >>> 0;
+  if (!p) throw new Error("blood_alloc failed");
+  const buf = exports.memory.buffer;
+  const bytes = new Uint8Array(buf, p, size);
+  const view = new DataView(buf, p, size);
+  let at = 0;
+  const str = (s) => {
+    const n = s.length ? enc.encodeInto(s, bytes.subarray(at + 4)).written : 0;
+    view.setUint32(at, n, true);
+    at += 4 + n;
+  };
   str(method);
   str(url);
-  const hs = [...headers];
-  parts.push(u32(hs.length)); size += 4;
-  for (const [k, v] of hs) { str(k); str(v); }
-  parts.push(u32(body.length), body); size += 4 + body.length;
-  const out = new Uint8Array(size);
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
+  view.setUint32(at, hs.length / 2, true); at += 4;
+  for (let i = 0; i < hs.length; i++) str(hs[i]);
+  view.setUint32(at, body.length, true); at += 4;
+  if (body.length) { bytes.set(body, at); at += body.length; }
+  return [p, size, at];
 }
 
-const u32 = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b; };
-const lbytes = (b) => concat([u32(b.length), b]);
-const lstr = (s) => lbytes(enc.encode(s));
-function concat(parts) {
-  let n = 0;
-  for (const p of parts) n += p.length;
-  const out = new Uint8Array(n);
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
+// A growing little-endian byte writer for what imports hand back to the module: one buffer
+// instead of a small array per field.
+class Out {
+  constructor(n = 256) { this.b = new Uint8Array(n); this.v = new DataView(this.b.buffer); this.n = 0; }
+  room(k) {
+    if (this.n + k <= this.b.length) return;
+    const b = new Uint8Array(Math.max(this.b.length * 2, this.n + k));
+    b.set(this.b.subarray(0, this.n));
+    this.b = b;
+    this.v = new DataView(b.buffer);
+  }
+  u8(x) { this.room(1); this.b[this.n++] = x; return this; }
+  u32(x) { this.room(4); this.v.setUint32(this.n, x, true); this.n += 4; return this; }
+  i64(x) { this.room(8); this.v.setBigInt64(this.n, BigInt(x), true); this.n += 8; return this; }
+  u64(x) { this.room(8); this.v.setBigUint64(this.n, BigInt(x), true); this.n += 8; return this; }
+  f64(x) { this.room(8); this.v.setFloat64(this.n, x, true); this.n += 8; return this; }
+  // Length-prefixed bytes or text.
+  bytes(x) { this.u32(x.length); this.room(x.length); this.b.set(x, this.n); this.n += x.length; return this; }
+  str(s) {
+    this.room(4 + 3 * s.length);
+    const w = s.length ? enc.encodeInto(s, this.b.subarray(this.n + 4)).written : 0;
+    this.v.setUint32(this.n, w, true);
+    this.n += 4 + w;
+    return this;
+  }
+  done() { return this.b.subarray(0, this.n); }
 }
 
 // D1 values (artery/d1.blood): tag byte, then 1 i64 / 2 f64 / 3 text / 4 blob payloads.
@@ -57,38 +95,28 @@ function decodeValues(b) {
   return out;
 }
 
-function encodeValue(x) {
-  if (x === null || x === undefined) return new Uint8Array([0]);
-  if (typeof x === "number" || typeof x === "bigint") {
-    const b = new Uint8Array(9);
-    const v = new DataView(b.buffer);
-    if (typeof x === "bigint" || Number.isInteger(x)) { b[0] = 1; v.setBigInt64(1, BigInt(x), true); }
-    else { b[0] = 2; v.setFloat64(1, x, true); }
-    return b;
-  }
-  if (typeof x === "string") return concat([new Uint8Array([3]), lstr(x)]);
-  const bytes = x instanceof ArrayBuffer ? new Uint8Array(x) : new Uint8Array(x.buffer ?? x, x.byteOffset ?? 0, x.byteLength ?? x.length);
-  return concat([new Uint8Array([4]), lbytes(bytes)]);
+function encodeValue(o, x) {
+  if (x === null || x === undefined) o.u8(0);
+  else if (typeof x === "bigint" || (typeof x === "number" && Number.isInteger(x))) o.u8(1).i64(x);
+  else if (typeof x === "number") o.u8(2).f64(x);
+  else if (typeof x === "string") o.u8(3).str(x);
+  else o.u8(4).bytes(x instanceof ArrayBuffer ? new Uint8Array(x) : new Uint8Array(x.buffer ?? x, x.byteOffset ?? 0, x.byteLength ?? x.length));
 }
 
 function encodeRows(columns, rows) {
-  const parts = [u32(columns.length), ...columns.map(lstr), u32(rows.length)];
-  for (const r of rows) for (const x of r) parts.push(encodeValue(x));
-  return concat(parts);
+  const o = new Out();
+  o.u32(columns.length);
+  for (const c of columns) o.str(c);
+  o.u32(rows.length);
+  for (const r of rows) for (const x of r) encodeValue(o, x);
+  return o.done();
 }
 
-function encodeRun(changes, last) {
-  const b = new Uint8Array(16);
-  const v = new DataView(b.buffer);
-  v.setBigUint64(0, BigInt(changes), true);
-  v.setBigInt64(8, BigInt(last), true);
-  return b;
-}
+const encodeRun = (changes, last) => new Out(16).u64(changes).i64(last).done();
 
 // R2 object info (artery/r2.blood): key, etag, content type, size (u64), uploaded (u64 ms).
-const u64 = (n) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), true); return b; };
-function encodeInfo(o) {
-  return concat([lstr(o.key), lstr(o.etag ?? ""), lstr(o.httpMetadata?.contentType ?? "application/octet-stream"), u64(o.size ?? 0), u64(o.uploaded ? o.uploaded.getTime() : 0)]);
+function encodeInfo(o, x) {
+  return o.str(x.key).str(x.etag ?? "").str(x.httpMetadata?.contentType ?? "application/octet-stream").u64(x.size ?? 0).u64(x.uploaded ? x.uploaded.getTime() : 0);
 }
 
 // R2 serve (artery.r2_serve_marker): the module answered with a marker instead of a body; the
@@ -159,11 +187,19 @@ export function blood(module, options = {}) {
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, pending: null, out: null };
+    const ctx = { env: null, pending: null, out: null, warming: false, sync: false, io: 0 };
     let inst;
+    // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
+    // anything, so the request can be run again under JSPI without having started any I/O.
+    const io = (fn) => new WebAssembly.Suspending((...args) => {
+      if (ctx.sync) throw NEEDS_JSPI;
+      ctx.io++;
+      return fn(...args);
+    });
     const mem = () => new Uint8Array(inst.exports.memory.buffer);
     const read = (p, n) => mem().slice(p >>> 0, (p >>> 0) + (n >>> 0));
-    const text = (p, n) => dec.decode(read(p, n));
+    const view = (p, n) => new Uint8Array(inst.exports.memory.buffer, p >>> 0, n >>> 0);
+    const text = (p, n) => (n >>> 0 ? dec.decode(view(p, n)) : "");
     const hold = (s) => { ctx.pending = typeof s === "string" ? enc.encode(s) : s; return ctx.pending.length; };
     const kv = (name) => {
       const ns = ctx.env?.[name];
@@ -176,7 +212,7 @@ export function blood(module, options = {}) {
     };
     const failR2 = (name, err) => { hold(err ? String(err) : `no R2 bucket bound as ${name}`); return -2; };
     const imports = { env: {
-      artery_kv_get: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+      artery_kv_get: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
         try {
@@ -184,7 +220,7 @@ export function blood(module, options = {}) {
           return v === null ? -1 : hold(v);
         } catch (e) { return failKv(name, e); }
       }),
-      artery_kv_put: new WebAssembly.Suspending(async (bp, bn, kp, kn, vp, vn, ttl, exp) => {
+      artery_kv_put: io(async (bp, bn, kp, kn, vp, vn, ttl, exp) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
         const opts = {};
@@ -192,13 +228,13 @@ export function blood(module, options = {}) {
         if (exp >>> 0) opts.expiration = exp >>> 0;
         try { await ns.put(text(kp, kn), text(vp, vn), opts); return 0; } catch (e) { return failKv(name, e); }
       }),
-      artery_kv_delete: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+      artery_kv_delete: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
         try { await ns.delete(text(kp, kn)); return 0; } catch (e) { return failKv(name, e); }
       }),
       // A page: complete (u8), cursor, key count, keys.
-      artery_kv_list: new WebAssembly.Suspending(async (bp, bn, pp, pn, cp, cn, limit) => {
+      artery_kv_list: io(async (bp, bn, pp, pn, cp, cn, limit) => {
         const name = text(bp, bn), ns = kv(name);
         if (!ns) return failKv(name);
         const opts = {};
@@ -208,18 +244,20 @@ export function blood(module, options = {}) {
         if (limit >>> 0) opts.limit = limit >>> 0;
         try {
           const r = await ns.list(opts);
-          return hold(concat([new Uint8Array([r.list_complete ? 1 : 0]), lstr(r.cursor ?? ""), u32(r.keys.length), ...r.keys.map((k) => lstr(k.name))]));
+          const o = new Out().u8(r.list_complete ? 1 : 0).str(r.cursor ?? "").u32(r.keys.length);
+          for (const k of r.keys) o.str(k.name);
+          return hold(o.done());
         } catch (e) { return failKv(name, e); }
       }),
       artery_var: (np, nn) => {
         const v = ctx.env?.[text(np, nn)];
         return typeof v === "string" ? hold(v) : -1;
       },
-      artery_d1: new WebAssembly.Suspending(async (bp, bn, sp, sn, pp, pn, rows) => {
+      artery_d1: io(async (bp, bn, sp, sn, pp, pn, rows) => {
         const name = text(bp, bn), db = ctx.env?.[name];
         if (!db || typeof db.prepare !== "function") { hold(`no D1 database bound as ${name}`); return -2; }
         try {
-          const stmt = db.prepare(text(sp, sn)).bind(...decodeValues(read(pp, pn)));
+          const stmt = db.prepare(text(sp, sn)).bind(...decodeValues(view(pp, pn)));
           if (rows) {
             const r = await stmt.raw({ columnNames: true });
             return hold(encodeRows(r[0] ?? [], r.slice(1)));
@@ -228,46 +266,46 @@ export function blood(module, options = {}) {
           return hold(encodeRun(r.meta?.changes ?? 0, r.meta?.last_row_id ?? 0));
         } catch (e) { hold(String(e?.message ?? e)); return -2; }
       }),
-      artery_fetch: new WebAssembly.Suspending(async (rp, rn) => {
+      artery_fetch: io(async (rp, rn) => {
         try {
           const r = decodeRequest(read(rp, rn));
           const res = await globalThis.fetch(r.url, { method: r.method, headers: r.headers, body: r.body.length ? r.body : undefined });
           const lines = [...res.headers].map(([k, v]) => `${k}: ${v}\n`).join("");
-          return hold(concat([u32(res.status), lstr(lines), lbytes(new Uint8Array(await res.arrayBuffer()))]));
+          return hold(new Out().u32(res.status).str(lines).bytes(new Uint8Array(await res.arrayBuffer())).done());
         } catch (e) { hold(String(e?.message ?? e)); return -2; }
       }),
-      artery_r2_get: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+      artery_r2_get: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         try {
           const o = await b.get(text(kp, kn));
           if (o === null) return -1;
-          return hold(concat([encodeInfo(o), lbytes(new Uint8Array(await o.arrayBuffer()))]));
+          return hold(encodeInfo(new Out(), o).bytes(new Uint8Array(await o.arrayBuffer())).done());
         } catch (e) { return failR2(name, e); }
       }),
-      artery_r2_head: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+      artery_r2_head: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         try {
           const o = await b.head(text(kp, kn));
-          return o === null ? -1 : hold(encodeInfo(o));
+          return o === null ? -1 : hold(encodeInfo(new Out(), o).done());
         } catch (e) { return failR2(name, e); }
       }),
-      artery_r2_put: new WebAssembly.Suspending(async (bp, bn, kp, kn, vp, vn, cp, cn) => {
+      artery_r2_put: io(async (bp, bn, kp, kn, vp, vn, cp, cn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         try {
           const o = await b.put(text(kp, kn), read(vp, vn), { httpMetadata: { contentType: text(cp, cn) } });
-          return hold(encodeInfo(o));
+          return hold(encodeInfo(new Out(), o).done());
         } catch (e) { return failR2(name, e); }
       }),
-      artery_r2_delete: new WebAssembly.Suspending(async (bp, bn, kp, kn) => {
+      artery_r2_delete: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         try { await b.delete(text(kp, kn)); return 0; } catch (e) { return failR2(name, e); }
       }),
       // A page: truncated (u8), cursor, object count, infos, prefix count, prefixes.
-      artery_r2_list: new WebAssembly.Suspending(async (bp, bn, pp, pn, cp, cn, dp, dn, limit) => {
+      artery_r2_list: io(async (bp, bn, pp, pn, cp, cn, dp, dn, limit) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
         const opts = { include: ["httpMetadata"] };
@@ -279,7 +317,11 @@ export function blood(module, options = {}) {
         try {
           const r = await b.list(opts);
           const prefixes = r.delimitedPrefixes ?? [];
-          return hold(concat([new Uint8Array([r.truncated ? 1 : 0]), lstr(r.truncated ? r.cursor ?? "" : ""), u32(r.objects.length), ...r.objects.map(encodeInfo), u32(prefixes.length), ...prefixes.map(lstr)]));
+          const o = new Out().u8(r.truncated ? 1 : 0).str(r.truncated ? r.cursor ?? "" : "").u32(r.objects.length);
+          for (const x of r.objects) encodeInfo(o, x);
+          o.u32(prefixes.length);
+          for (const x of prefixes) o.str(x);
+          return hold(o.done());
         } catch (e) { return failR2(name, e); }
       }),
       artery_pending: () => (ctx.pending ? ctx.pending.length : 0),
@@ -290,19 +332,34 @@ export function blood(module, options = {}) {
         ctx.pending = null;
         return len;
       },
+      // Headers as [name, value] pairs, straight into the Response; the body is copied out,
+      // since the instance's memory is reused.
       artery_respond: (status, hp, hn, bp, bn) => {
-        const headers = new Headers();
-        for (const line of text(hp, hn).split("\n")) {
-          const i = line.indexOf(": ");
-          if (i > 0) headers.append(line.slice(0, i), line.slice(i + 2));
+        const buf = inst.exports.memory.buffer;
+        const lines = hn ? dec.decode(new Uint8Array(buf, hp >>> 0, hn >>> 0)) : "";
+        const headers = [];
+        let r2 = false;
+        let at = 0;
+        while (at < lines.length) {
+          let end = lines.indexOf("\n", at);
+          if (end < 0) end = lines.length;
+          const i = lines.indexOf(": ", at);
+          if (i > at && i < end) {
+            const name = lines.slice(at, i);
+            if (name.length === 18 && name.toLowerCase() === "x-artery-r2-bucket") r2 = true;
+            headers.push([name, lines.slice(i + 2, end)]);
+          }
+          at = end + 1;
         }
-        ctx.out = { status, headers, body: read(bp, bn) };
+        const n = bn >>> 0;
+        ctx.out = { status, headers, r2, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
       },
-      artery_log: (level, p, n) => (level ? console.error : console.log)(text(p, n)),
+      artery_log: (level, p, n) => { if (!ctx.warming) (level ? console.error : console.log)(text(p, n)); },
     }};
     inst = new WebAssembly.Instance(module, imports);
     inst.exports.__wasm_call_ctors?.();
-    return { inst, ctx, handle: WebAssembly.promising(inst.exports.artery_handle) };
+    const ex = inst.exports;
+    return { inst, ctx, handle: WebAssembly.promising(ex.artery_handle), sync: ex.artery_handle, route: ex.artery_route ?? null };
   }
 
   // Blood leaves its last trap at __blood_last_trap_ptr():
@@ -320,33 +377,108 @@ export function blood(module, options = {}) {
     } catch { return ""; }
   }
 
-  async function fetch(request, env) {
-    const body = new Uint8Array(await request.arrayBuffer());
-    const it = pool.pop() ?? instantiate();
-    it.ctx.env = env;
-    it.ctx.out = null;
-    it.ctx.pending = null;
-    const bytes = encodeRequest(request.method, request.url, request.headers, body);
+  // What each route has shown, by the number artery_route gives it: how many JSPI runs it has
+  // made without waiting on the Worker, or NEVER_SYNC once it has waited. A route that has run
+  // SYNC_AFTER times without waiting runs without JSPI from then on (saves ~20 µs a request);
+  // if it then does wait, the sync run stops at that call and the request runs again under JSPI.
+  // Route 0 (no route: a 404 or 405) never waits.
+  const seen = new Map();
+
+  // Runs `request` on `it`. Answers the Response, or RETRY when a sync run needed JSPI after all
+  // (`it` is dropped then: the run was cut short inside the module).
+  async function serve(it, request, env, state, forceJspi) {
+    const ex = it.inst.exports;
+    const ctx = it.ctx;
+    const method = request.method, url = request.url;
+    let route = -1, wants = true;
+    let p = 0, size = 0, used = 0;
+    if (it.route) {
+      let info;
+      try {
+        [p, size, used] = writeRequest(ex, method, url, NO_HEADERS, EMPTY);
+        info = it.route(p, used) >>> 0;
+      } catch (e) {
+        console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
+        return new Response("Internal Server Error\n", { status: 500 });
+      }
+      route = info >>> 1;
+      wants = (info & 1) === 1;
+      if (wants) ex.blood_free(p, size);
+    }
+    if (wants) {
+      if (state.body === null) state.body = request.body === null ? EMPTY : new Uint8Array(await request.arrayBuffer());
+      [p, size, used] = writeRequest(ex, method, url, request.headers, state.body);
+    }
+    const runs = route > 0 ? seen.get(route) ?? 0 : 0;
+    const sync = !forceJspi && route >= 0 && (route === 0 || runs >= SYNC_AFTER);
+    ctx.env = env;
+    ctx.out = null;
+    ctx.pending = null;
+    ctx.io = 0;
+    ctx.sync = sync;
     let ok = false;
     try {
-      const p = it.inst.exports.blood_alloc(bytes.length, 16) >>> 0;
-      if (!p) throw new Error("blood_alloc failed");
-      new Uint8Array(it.inst.exports.memory.buffer).set(bytes, p);
-      await it.handle(p, bytes.length);
-      it.inst.exports.blood_free(p, bytes.length);
-      ok = it.ctx.out !== null;
+      if (sync) it.sync(p, used);
+      else await it.handle(p, used);
+      ex.blood_free(p, size);
+      ok = ctx.out !== null;
     } catch (e) {
+      ctx.sync = false;
+      ctx.env = null;
+      // Newer V8s refuse the call themselves (SuspendError) before the import runs.
+      if (sync && (e === NEEDS_JSPI || (WebAssembly.SuspendError && e instanceof WebAssembly.SuspendError))) {
+        seen.set(route, NEVER_SYNC);
+        return RETRY;
+      }
       console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
     }
-    const out = it.ctx.out;
-    it.ctx.env = null;
-    it.ctx.out = null;
-    if (ok && reuse && pool.length < POOL_MAX && it.inst.exports.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
+    ctx.sync = false;
+    if (ok && !sync && route > 0 && runs !== NEVER_SYNC) seen.set(route, ctx.io ? NEVER_SYNC : runs + 1);
+    const out = ctx.out;
+    ctx.env = null;
+    ctx.out = null;
+    if (ok && reuse && pool.length < POOL_MAX && ex.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
     if (!ok) return new Response("Internal Server Error\n", { status: 500 });
-    if (out.headers.has("x-artery-r2-bucket")) return serveR2(request, out, env);
-    const noBody = request.method === "HEAD" || out.status === 204 || out.status === 304;
-    return new Response(noBody ? null : out.body, { status: out.status, headers: out.headers });
-  };
+    if (out.r2) return serveR2(request, out, env);
+    const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
+    return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
+  }
+
+  async function fetch(request, env) {
+    const state = { body: null };
+    const res = await serve(pool.pop() ?? instantiate(), request, env, state, false);
+    return res === RETRY ? serve(pool.pop() ?? instantiate(), request, env, state, true) : res;
+  }
+
+  // A warm-up at load time, in the isolate's startup rather than in its first request: make the
+  // first instance and send it a request for a path no app has. That does the lazy compilation
+  // of the module's request path and the wrappers ahead of time (on workerd the first request
+  // went from ~8 ms of CPU to ~2 ms, a JavaScript Worker's). Logs are muted; if anything throws
+  // the instance is dropped.
+  function warmUp(times) {
+    if (!(times > 0)) return;
+    const it = instantiate();
+    const ex = it.inst.exports;
+    it.ctx.warming = true;
+    it.ctx.sync = true;
+    try {
+      for (let i = 0; i < times; i++) {
+        const [p, size, used] = writeRequest(ex, "GET", "https://artery.invalid/.artery/warm-up", WARM_HEADERS, EMPTY);
+        if (it.route) it.route(p, used);
+        it.sync(p, used);
+        ex.blood_free(p, size);
+        const out = it.ctx.out;
+        it.ctx.out = null;
+        it.ctx.pending = null;
+        if (!out) return;
+        new Response(out.body, { status: out.status, headers: out.headers });
+      }
+      it.ctx.warming = false;
+      it.ctx.sync = false;
+      pool.push(it);
+    } catch {}
+  }
+  warmUp(options.warm ?? WARM_TIMES);
   fetch.stats = () => ({ pooled: pool.length, memory: pool.map((it) => it.inst.exports.memory.buffer.byteLength) });
   return fetch;
 }

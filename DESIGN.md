@@ -77,8 +77,10 @@ test "typed parameters, 404 and 405" {
 
 ## Routing
 
-`@derive(artery.Routes)` on a service writes one function,
-`fn {T}.handle(req: artery.Request) -> artery.Response needs { {T} }`. Because the routes are a
+`@derive(artery.Routes)` on a service writes
+`fn {T}.handle(req: artery.Request) -> artery.Response needs { {T} }`, and
+`fn {T}.route_info(req) -> u64` (which route would answer, and whether it takes the request; the
+Worker's shim asks it first, see "The Worker side"). Because the routes are a
 service's operations, a route's implementation can `needs { .. }` anything (on its layer), which
 a table of function pointers could not (`fn(..) needs { S }` is not a type in Blood).
 
@@ -289,7 +291,7 @@ length (-1 none, -2 error with the message pending) and `artery_take` copies the
 | Command | Does |
 |---|---|
 | `artery new <dir>` | copies `template/`: `app/` (package, routes + layer + templates, tests), `workspace.blood`, `cloudflare.config.ts`, `package.json` |
-| `artery build [--debug]` | `build/app.wasm`, `build/shim.mjs`, `build/worker.js` (the config's entrypoint) |
+| `artery build [--debug]` (`--debug` keeps function names for profiles) | `build/app.wasm`, `build/shim.mjs`, `build/worker.js` (the config's entrypoint) |
 | `artery test [args]` | `blood test <app package>`, natively |
 | `artery dev [args]` | build, then `cf dev` (local workerd with every binding simulated); rebuilds when `app/**/*.blood` changes, and on a compile error prints it and keeps serving the last good build |
 | `artery deploy [args]` | build, then `cf deploy` |
@@ -316,10 +318,13 @@ Clean timings for a new app: `artery test` 5.5 s, `artery build` 4 s, a rebuild 
 ```
 JS shim (js/shim.mjs)                     Blood module (wasm32-unknown-unknown cdylib)
 ---------------------                     ----------------------------------------------
-encode Request -> bytes --blood_alloc-->
-promising(artery_handle)(ptr, len) ----->  artery_handle(req: [u8]) -> u32
-                                             provide { artery.host.Worker, app.App.Live }
-env.artery_kv_get / _d1 / _fetch /  <----      artery.Kv.get(..), artery.D1.query(..), ..
+method + url -> bytes --blood_alloc-->
+artery_route(ptr, len) ----------------->  app.App.route_info(req): route number, takes Request?
+[headers + body -> bytes, if it does]
+artery_handle(ptr, len) ---------------->  artery_handle(req: [u8]) -> u32
+  (through promising() unless the route     provide { artery.host.Worker, *.Live, app.App.Live }
+   is known not to wait)
+env.artery_kv_get / _d1 / _fetch /  <----      Notes.get(..), Db.query(..), ..
   _r2_* (WebAssembly.Suspending)               (the Blood stack is suspended meanwhile)
 env.artery_take                   <-----       copies the answer in
 env.artery_respond(status, headers, body) <-- artery.host.respond(res)
@@ -328,6 +333,25 @@ new Response(...)
 
 - **JSPI works with Blood's wasm**, locally (Node 24, workerd) and on Cloudflare, for every
   binding call.
+- **Only what a route can see crosses over.** The shim first sends method and URL to
+  `artery_route` (the Routes derive's `route_info`, exported by the CLI's glue). Headers and body
+  are read and copied in only when the matched operation takes `artery.Request`: a Cloudflare
+  request carries ~18 headers, and turning them into JS strings and bytes was the largest part of
+  the gap to a JS Worker.
+- **JSPI only when a route waits.** A `promising` call costs ~20 µs on workerd. The shim learns,
+  per route and isolate: after two JSPI runs with no binding call, the route runs through the
+  plain export. If such a run reaches a binding after all, the shim refuses the call before it
+  starts (V8 raises `SuspendError` itself on workerd; on Node's V8 the import runs first, so the
+  shim's own guard throws before any I/O), drops the instance, runs the request again under JSPI
+  and marks the route as waiting. Unmatched requests (404/405) never wait.
+- **Warm-up at load:** `blood(module)` makes the first instance and sends it one request for a
+  path no app has, through the plain export with logs muted. That moves the instance and the
+  lazy compilation of the request path into the isolate's startup (Cloudflare's reported startup
+  went from 1-2 ms to ~10 ms) and out of the first request (on workerd: 8.4 ms of CPU down to
+  ~1.9 ms, a JS Worker's 2.0). `blood(module, { warm: 0 })` turns it off.
+- **Marshalling writes in place:** the request goes straight into the instance's memory (one
+  allocation, `TextEncoder.encodeInto` per field); imports answer through one growing buffer
+  (`Out`) rather than a small array per field.
 - **Instances are pooled with no memory reset**: Blood frees what it allocates (memory flat
   over 50,000 requests in the spike). 16 idle per isolate; an instance is dropped after a trap or
   past 16 MB.
@@ -385,14 +409,47 @@ down: per-isolate cold work (lazy wasm compilation, new instances on pool misses
 many isolates at this traffic), and JSPI stack switching on real I/O (the KV/D1 gap). Both
 are far under the free plan's 10 ms CPU limit.
 
+### After the CPU work (2026-12-22, second session)
+
+Where the time went, found locally first (workerd with a raw capnp config, CPU from
+`/proc/<pid>/task/*/schedstat`, 20,000 requests, and V8 profiles through workerd's inspector), then
+checked on Cloudflare:
+
+- **Not cold isolates.** A probe Worker returning a per-isolate id showed 600 requests at 8 in
+  flight landing on 2-3 isolates (530 / 70; 848 / 350): the bench runs warm.
+- **Headers.** Cloudflare adds ~18 headers (cf-*, x-forwarded-*, sec-*, a long user-agent); local
+  tests had sent 3. With 18 realistic headers, local workerd reproduced the whole Cloudflare gap:
+  `/hello` 330-350 µs for Blood against 150 µs for JS. Iterating `request.headers` (C++ to JS
+  strings) cost ~30 µs, encoding and Blood's decoding ~12 µs, and the old per-field encoder
+  (`u32()` made a Uint8Array and DataView for every length) most of the rest.
+- **JSPI:** ~18 µs a request for `promising` on workerd, even when nothing suspends.
+- **The first request** in an isolate: 8.4 ms of CPU (instantiate 3.7 ms, lazy compilation).
+- Smaller: the router split pattern and path into vectors for every route it tried (now a
+  no-allocation prefix check first), D1/R2/KV answers built from many small arrays.
+
+Same session, same load, CPU p50 ms (`old` = the shim before these changes), two runs:
+
+| Route | Blood now | Blood before | JS twin |
+|---|---|---|---|
+| `/hello/{name}` | 0.25, 0.23 | 0.31, 0.28 | 0.14, 0.14 |
+| `/page` | 0.26, 0.24 | 0.30, 0.29 | 0.17, 0.17 |
+| `/kv` (takes the request: headers cross) | 0.61, 0.53 | 0.63, 0.58 | 0.35, 0.34 |
+| `/d1/{id}` | 0.70, 0.71 | 0.78, 0.80 | 0.51, 0.50 |
+
+p99 for `/hello` went from 3.6-3.8 ms to 1.3 ms. TTFB stayed the same as JS's within noise. What's
+left: `/hello`'s ~0.1 ms is the extra JS↔wasm crossings, the Response built from header pairs,
+and Blood's own routing and text work; `/kv` still pays for every header because its operation
+takes `artery.Request` (for one header). Header and query parameters by attribute would let the
+shim send only the headers a route names.
+
 Right after a deploy, about half the requests got Cloudflare's `error code: 1042`/`1104` for
 roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 
 ## Open problems
 
-1. **CPU overhead vs JS** (above): find where the extra 0.2-0.8 ms goes on Cloudflare
-   (profile per-isolate startup and JSPI suspension; consider `--debug`-free builds with
-   smaller code, caching the compiled module, fewer imports).
+1. **CPU overhead vs JS** (above): now ~0.1 ms at the median for pure routes and ~0.2 ms for
+   binding routes. Next: header/query parameters by attribute (send only named headers), one
+   decode for probe and handle, and the JSPI cost of each binding call.
 2. **Templates:** `Option` blocks, other integer widths, generic structs, partial attributes;
    whitespace control (the trailing newline of a template is dropped, inner indentation kept).
 3. **Routing:** several failure types per route; query/form/header parameters by attribute;

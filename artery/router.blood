@@ -6,7 +6,37 @@ namespace artery
 /// Whether `req` is for `method` (HEAD also matches GET) and its path matches `pattern`.
 pub fn artery.route_hit(req: artery.Request, method: str, pattern: str) -> bool {
     let m_ok: bool = req.method == method || (method == "GET" && req.method == "HEAD")
-    m_ok && artery.match_path(pattern, req.path()) is .Some(_)
+    if !m_ok { return false }
+    let path: str = req.path()
+    may_match(pattern, path) && artery.match_path(pattern, path) is .Some(_)
+}
+
+/// Whether `path` can match `pattern`, checked without allocating, so the routes before the
+/// right one cost little: the pattern's text up to its first parameter must start the path
+/// (parameters are whole segments, so that text is literal segments), a pattern with no
+/// parameters must be the whole path, and without a `{*rest}` both have as many segments.
+priv fn may_match(pattern: str, path: str) -> bool {
+    let n: u64 = pattern.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = pattern.byte(i)
+        if c == '{' || c == '*' { break }
+        if i >= path.len() {
+            // `/files/{*rest}` (or `/files/*`) also takes `/files`.
+            return c == '/' && i + 1 < n && (pattern.byte(i + 1) == '*' || (pattern.byte(i + 1) == '{' && i + 2 < n && pattern.byte(i + 2) == '*'))
+        }
+        if path.byte(i) != c { return false }
+        i += 1
+    }
+    if i == n { return path.len() == n }
+    if pattern.contains("{*") || pattern.ends_with("/*") { return true }
+    slashes(pattern) == slashes(path)
+}
+
+priv fn slashes(s: str) -> u64 {
+    let k: u64 = 0
+    for j in 0..s.len() { if s.byte(j) == '/' { k += 1 } }
+    k
 }
 
 /// The path parameters of `req` under `pattern` (empty when it does not match).

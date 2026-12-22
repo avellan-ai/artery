@@ -1,1 +1,1 @@
-Workspace { members: ["web", "web_host", "examples/notes", "examples/notes/worker"] }
+Workspace { members: ["artery", "artery_host", "examples/notes", "examples/notes/worker"] }

@@ -1,6 +1,6 @@
 // The JavaScript side of a artery Worker. It runs a Blood module built with
 // `--target wasm32-unknown-unknown --emit cdylib` that exports `artery_handle(req: [u8]) -> u32`
-// and imports `env.artery_*` (web_host/host.blood). Each request gets an instance to itself; the
+// and imports `env.artery_*` (artery_host/host.blood). Each request gets an instance to itself; the
 // instance goes back to a small pool afterwards. Imports that wait on the Worker (KV) are
 // JSPI-suspending, so the export runs through WebAssembly.promising.
 
@@ -37,7 +37,7 @@ function concat(parts) {
   return out;
 }
 
-// D1 values (web/d1.blood): tag byte, then 1 i64 / 2 f64 / 3 text / 4 blob payloads.
+// D1 values (artery/d1.blood): tag byte, then 1 i64 / 2 f64 / 3 text / 4 blob payloads.
 function decodeValues(b) {
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
   let at = 0;
@@ -85,13 +85,13 @@ function encodeRun(changes, last) {
   return b;
 }
 
-// R2 object info (web/r2.blood): key, etag, content type, size (u64), uploaded (u64 ms).
+// R2 object info (artery/r2.blood): key, etag, content type, size (u64), uploaded (u64 ms).
 const u64 = (n) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), true); return b; };
 function encodeInfo(o) {
   return concat([lstr(o.key), lstr(o.etag ?? ""), lstr(o.httpMetadata?.contentType ?? "application/octet-stream"), u64(o.size ?? 0), u64(o.uploaded ? o.uploaded.getTime() : 0)]);
 }
 
-// R2 serve (web.r2_serve_marker): the module answered with a marker instead of a body; the
+// R2 serve (artery.r2_serve_marker): the module answered with a marker instead of a body; the
 // object streams from R2 into the response without passing through the module. R2 handles
 // If-None-Match etc. (onlyIf) and Range from the request's own headers, as cgull's shim does.
 async function serveR2(request, out, env) {
@@ -141,7 +141,7 @@ async function serveR2(request, out, env) {
   return new Response(obj.body, { status, headers });
 }
 
-// The request format of web/wire.blood, for outgoing fetches.
+// The request format of artery/wire.blood, for outgoing fetches.
 function decodeRequest(b) {
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
   let at = 0;

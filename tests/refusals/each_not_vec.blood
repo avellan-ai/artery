@@ -1,8 +1,8 @@
 /// expect: `{#each title}` needs a Vec or slice, not str
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <ul>{#each title as t}<li>{t}</li>{/each}</ul>
     """)
 pub struct BadEach {

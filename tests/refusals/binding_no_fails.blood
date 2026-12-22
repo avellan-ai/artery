@@ -1,7 +1,7 @@
-/// expect: `Db.run` should be declared `fn run(sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError };`
-namespace web.refusals
+/// expect: `Db.run` should be declared `fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };`
+namespace artery.refusals
 
-@derive(web.D1) @web.binding("DB")
-pub service web.refusals.Db {
-    fn run(sql: str, params: Vec<web.Value>) -> web.D1Run;
+@derive(artery.D1) @artery.binding("DB")
+pub service artery.refusals.Db {
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run;
 }

@@ -1,27 +1,27 @@
 namespace bench
 
 test "every route on the test layers" {
-    provide { web.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
-        assert bench.App.handle(web.Request.of("GET", "/hello/x")).text_body() == "Hello, x!\n"
-        let p = bench.App.handle(web.Request.of("GET", "/page"))
+    provide { artery.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
+        assert bench.App.handle(artery.Request.of("GET", "/hello/x")).text_body() == "Hello, x!\n"
+        let p = bench.App.handle(artery.Request.of("GET", "/page"))
         assert p.status == 200 && p.text_body().contains("<td><a href=\"/items/item-3\">Item &lt;3&gt; &amp; co</a></td><td>121</td>")
         bench.Counts.put("count", "41")?
-        assert bench.App.handle(web.Request.of("GET", "/kv")).text_body() == "count 42, wrote hit-local\n"
+        assert bench.App.handle(artery.Request.of("GET", "/kv")).text_body() == "count 42, wrote hit-local\n"
         assert bench.Counts.get("hit-local")? == .Some("42")
-        web.D1Control.answer("SELECT id, name, price FROM items WHERE id = ?", [
-            web.Row.of(["id", "name", "price"], [web.Value.Int { value: 3 }, web.Value.Text { value: "Item 3" }, web.Value.Int { value: 121 }]),
+        artery.D1Control.answer("SELECT id, name, price FROM items WHERE id = ?", [
+            artery.Row.of(["id", "name", "price"], [artery.Value.Int { value: 3 }, artery.Value.Text { value: "Item 3" }, artery.Value.Int { value: 121 }]),
         ])
-        assert bench.App.handle(web.Request.of("GET", "/d1/3")).text_body() == "{\"id\":3,\"name\":\"Item 3\",\"price\":121}"
-        assert web.D1Control.log() == ["SELECT id, name, price FROM items WHERE id = ? [3]"]
-        assert bench.App.handle(web.Request.of("GET", "/r2")).text_body() == "text/plain: hello from blood\n"
-        web.FetchControl.reply("https://example.com/", web.Response.html(200, web.SafeHtml.trusted("<title>Example Domain</title>")))
-        assert bench.App.handle(web.Request.of("GET", "/fetch")).text_body() == "status 200, 29 bytes, title: Example Domain\n"
+        assert bench.App.handle(artery.Request.of("GET", "/d1/3")).text_body() == "{\"id\":3,\"name\":\"Item 3\",\"price\":121}"
+        assert artery.D1Control.log() == ["SELECT id, name, price FROM items WHERE id = ? [3]"]
+        assert bench.App.handle(artery.Request.of("GET", "/r2")).text_body() == "text/plain: hello from blood\n"
+        artery.FetchControl.reply("https://example.com/", artery.Response.html(200, artery.SafeHtml.trusted("<title>Example Domain</title>")))
+        assert bench.App.handle(artery.Request.of("GET", "/fetch")).text_body() == "status 200, 29 bytes, title: Example Domain\n"
     }
 }
 
 test "a binding failure is a 500 with the reason logged" {
-    provide { web.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
-        let r = bench.App.handle(web.Request.of("GET", "/fetch"))
+    provide { artery.Testing, bench.Counts.Memory, bench.Db.Memory, bench.Files.Memory, bench.App.Live } {
+        let r = bench.App.handle(artery.Request.of("GET", "/fetch"))
         assert r.status == 500 && r.text_body() == "Internal Server Error\n"
         assert r.log == "binding fetch: no fake reply for https://example.com/"
     }

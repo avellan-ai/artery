@@ -2,8 +2,8 @@
 Package {
     name: "notes_worker"
     deps: [
-        Dep { name: "web" }
-        Dep { name: "web_host", allow_ffi: true }
+        Dep { name: "artery" }
+        Dep { name: "artery_host", allow_ffi: true }
         Dep { name: "notes" }
     ]
     ffi: Ffi {

@@ -1,7 +1,7 @@
-/// expect: `Notes.fetch` isn't a KV operation; web.Kv's are: fn get(key: str)
-namespace web.refusals
+/// expect: `Notes.fetch` isn't a KV operation; artery.Kv's are: fn get(key: str)
+namespace artery.refusals
 
-@derive(web.Kv) @web.binding("NOTES")
-pub service web.refusals.Notes {
-    fn fetch(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.Kv) @artery.binding("NOTES")
+pub service artery.refusals.Notes {
+    fn fetch(key: str) -> Option<str> fails { artery.BindingError };
 }

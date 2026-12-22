@@ -1,7 +1,7 @@
-/// expect: `web.Kv` can only be derived for a service
-namespace web.refusals
+/// expect: `artery.Kv` can only be derived for a service
+namespace artery.refusals
 
-@derive(web.Kv) @web.binding("NOTES")
-pub struct web.refusals.Notes {
+@derive(artery.Kv) @artery.binding("NOTES")
+pub struct artery.refusals.Notes {
     key: str
 }

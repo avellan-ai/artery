@@ -1,8 +1,8 @@
 /// expect: `titel` is not a field of BadField (its fields: title, tags)
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <h1>{titel}</h1>
     """)
 pub struct BadField {

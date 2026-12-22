@@ -1,43 +1,43 @@
 /// Cloudflare R2 (object storage), one service per bucket:
 ///
-///     @derive(web.R2) @web.binding("PHOTOS")
+///     @derive(artery.R2) @artery.binding("PHOTOS")
 ///     pub service Photos {
-///         fn get(key: str) -> Option<web.Object> fails { web.BindingError };
-///         fn put(key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
-///         fn head(key: str) -> Option<web.ObjectInfo> fails { web.BindingError };
-///         fn serve(req: web.Request, key: str) -> web.Response fails { web.BindingError };
+///         fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+///         fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+///         fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+///         fn serve(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
 ///     }
 ///
 ///     Photos.put("cover.jpg", bytes, "image/jpeg")?
 ///     if Photos.head("cover.jpg")? is .Some(info) { info.size }
 ///     let page = Photos.list(prefix: "2026/", delimiter: "/")?
 ///
-///     @web.get("/photos/{*key}")
-///     fn photo(req: web.Request, key: str) -> web.Response fails { web.BindingError } { Photos.serve(req, key)? }
+///     @artery.get("/photos/{*key}")
+///     fn photo(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError } { Photos.serve(req, key)? }
 ///
-/// The operations an R2 service may declare are `web.R2Host`'s, less the binding: `get`,
+/// The operations an R2 service may declare are `artery.R2Host`'s, less the binding: `get`,
 /// `put`, `head`, `delete`, `list`, `serve`. `Photos.Live` calls `env.PHOTOS`; `Photos.Memory`
-/// keeps objects in `web.R2Memory.Store` (in `web.Testing`).
+/// keeps objects in `artery.R2Memory.Store` (in `artery.Testing`).
 ///
 /// `serve` answers with the object itself: its content type, length and ETag, 304 for a
 /// matching `If-None-Match`, 206 for a `Range`, 416 for a range past the end, 404 when there's
 /// no such object. On the Worker the body streams from R2 to the client without passing
 /// through Blood (the response it returns is a marker the shim fills in, like cgull's
 /// cg_r2_serve); headers set on it (Cache-Control, say) are kept.
-namespace web
+namespace artery
 
 /// An R2 bucket as a service; see the namespace doc above.
 @deriver(
-    web.derive_r2,
-    attr_owner: web.binding,
+    artery.derive_r2,
+    attr_owner: artery.binding,
     outputs: ["layer {T}.Live", "layer {T}.Memory"],
-    uses: [web.binding, web.R2Host, web.R2Memory],
+    uses: [artery.binding, artery.R2Host, artery.R2Memory],
 )
 pub trait R2 {}
 
 /// What R2 knows about an object. `etag` is bare (no quotes); `uploaded` is milliseconds
 /// since the epoch (0 in memory).
-pub struct web.ObjectInfo {
+pub struct artery.ObjectInfo {
     pub key: str = ""
     pub size: u64 = 0
     pub etag: str = ""
@@ -46,7 +46,7 @@ pub struct web.ObjectInfo {
 }
 
 /// An object and its bytes.
-pub struct web.Object {
+pub struct artery.Object {
     pub key: str = ""
     pub size: u64 = 0
     pub etag: str = ""
@@ -56,19 +56,19 @@ pub struct web.Object {
 }
 
 /// The object's metadata without its body.
-pub fn web.Object.info(o: web.Object) -> web.ObjectInfo {
-    web.ObjectInfo { key: o.key.clone(), size: o.size, etag: o.etag.clone(), content_type: o.content_type.clone(), uploaded: o.uploaded }
+pub fn artery.Object.info(o: artery.Object) -> artery.ObjectInfo {
+    artery.ObjectInfo { key: o.key.clone(), size: o.size, etag: o.etag.clone(), content_type: o.content_type.clone(), uploaded: o.uploaded }
 }
 
 /// The body as text (invalid UTF-8 replaced).
-pub fn web.Object.text(o: web.Object) -> str {
+pub fn artery.Object.text(o: artery.Object) -> str {
     std.text.from_utf8_lossy(o.body)
 }
 
 /// Which objects `list` returns: keys starting with `prefix`, at most `limit` (0 for R2's
 /// default, 1000), after `cursor` (from the last page). With a `delimiter` ("/"), keys with
 /// more after the prefix are rolled up into `prefixes`, like folders.
-pub struct web.R2List {
+pub struct artery.R2List {
     pub prefix: str = ""
     pub cursor: str = ""
     pub limit: u64 = 0
@@ -76,84 +76,84 @@ pub struct web.R2List {
 }
 
 /// One page of objects, in key order. When `truncated`, pass `cursor` for the next page.
-pub struct web.R2Page {
-    pub objects: Vec<web.ObjectInfo> = []
+pub struct artery.R2Page {
+    pub objects: Vec<artery.ObjectInfo> = []
     pub prefixes: Vec<str> = []
     pub cursor: str = ""
     pub truncated: bool = false
 }
 
 /// Every R2 bucket on the Worker, by binding name. For derived layers: an app names its own
-/// `@derive(web.R2)` services. `web.R2Host.Live` is in web_host.
-pub service web.R2Host {
-    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError };
-    fn put(binding: str, key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
-    fn head(binding: str, key: str) -> Option<web.ObjectInfo> fails { web.BindingError };
-    fn delete(binding: str, key: str) fails { web.BindingError };
-    fn list(binding: str, opts: web.R2List) -> web.R2Page fails { web.BindingError };
-    fn serve(binding: str, req: web.Request, key: str) -> web.Response fails { web.BindingError };
+/// `@derive(artery.R2)` services. `artery.R2Host.Live` is in artery_host.
+pub service artery.R2Host {
+    fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(binding: str, key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+    fn delete(binding: str, key: str) fails { artery.BindingError };
+    fn list(binding: str, opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+    fn serve(binding: str, req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
 }
 
 /// The same operations over memory, for `.Memory` layers.
-pub service web.R2Memory {
-    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError };
-    fn put(binding: str, key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
-    fn head(binding: str, key: str) -> Option<web.ObjectInfo> fails { web.BindingError };
-    fn delete(binding: str, key: str) fails { web.BindingError };
-    fn list(binding: str, opts: web.R2List) -> web.R2Page fails { web.BindingError };
-    fn serve(binding: str, req: web.Request, key: str) -> web.Response fails { web.BindingError };
+pub service artery.R2Memory {
+    fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(binding: str, key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+    fn delete(binding: str, key: str) fails { artery.BindingError };
+    fn list(binding: str, opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+    fn serve(binding: str, req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
 }
 
 /// In-memory buckets: each starts empty. ETags are a hash of the body.
-pub layer web.R2Memory.Store: web.R2Memory {
-    let state: std.sync.Shared<std.sync.Mutex<Map<str, web.Object>>> =
-        std.sync.Shared.new_mutex<Map<str, web.Object>>(Map.new())
-    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError } {
+pub layer artery.R2Memory.Store: artery.R2Memory {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, artery.Object>>> =
+        std.sync.Shared.new_mutex<Map<str, artery.Object>>(Map.new())
+    fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError } {
         mem_r2_get(state, binding, key)
     }
-    fn put(binding: str, key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError } {
-        let o: web.Object = web.Object {
-            key: key.clone(), size: body.len(), etag: web.mem_etag(body), content_type: content_type.clone(), body: body.to_vec(),
+    fn put(binding: str, key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError } {
+        let o: artery.Object = artery.Object {
+            key: key.clone(), size: body.len(), etag: artery.mem_etag(body), content_type: content_type.clone(), body: body.to_vec(),
         }
-        let info: web.ObjectInfo = o.info()
-        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all => all.insert("$binding/$key", o.clone()) }
+        let info: artery.ObjectInfo = o.info()
+        std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all => all.insert("$binding/$key", o.clone()) }
         info
     }
-    fn head(binding: str, key: str) -> Option<web.ObjectInfo> fails { web.BindingError } {
+    fn head(binding: str, key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError } {
         match mem_r2_get(state, binding, key) {
             .Some(o) => .Some(o.info()),
             .None => .None,
         }
     }
-    fn delete(binding: str, key: str) fails { web.BindingError } {
-        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all => { let _ = all.remove("$binding/$key") } }
+    fn delete(binding: str, key: str) fails { artery.BindingError } {
+        std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all => { let _ = all.remove("$binding/$key") } }
     }
-    fn list(binding: str, opts: web.R2List) -> web.R2Page fails { web.BindingError } {
-        let infos: Vec<web.ObjectInfo> = []
+    fn list(binding: str, opts: artery.R2List) -> artery.R2Page fails { artery.BindingError } {
+        let infos: Vec<artery.ObjectInfo> = []
         let at: str = "$binding/"
-        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all =>
+        std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all =>
             for k in all.keys() {
                 if k.starts_with(at) && all.lookup(k) is .Some(o) { infos.push(o.info()) }
             }
         }
-        web.r2_page(infos, opts)
+        artery.r2_page(infos, opts)
     }
-    fn serve(binding: str, req: web.Request, key: str) -> web.Response fails { web.BindingError } {
+    fn serve(binding: str, req: artery.Request, key: str) -> artery.Response fails { artery.BindingError } {
         match mem_r2_get(state, binding, key) {
-            .Some(o) => web.serve_object(req, o),
-            .None => web.Response.not_found(),
+            .Some(o) => artery.serve_object(req, o),
+            .None => artery.Response.not_found(),
         }
     }
 }
 
-priv fn mem_r2_get(state: std.sync.Shared<std.sync.Mutex<Map<str, web.Object>>>, binding: str, key: str) -> Option<web.Object> {
-    let got: Option<web.Object> = .None
-    std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all => got = all.lookup("$binding/$key") }
+priv fn mem_r2_get(state: std.sync.Shared<std.sync.Mutex<Map<str, artery.Object>>>, binding: str, key: str) -> Option<artery.Object> {
+    let got: Option<artery.Object> = .None
+    std.sync.Shared.with_mutex<Map<str, artery.Object>, ()>(state) { mut all => got = all.lookup("$binding/$key") }
     got
 }
 
 /// An ETag for bytes in memory: FNV-1a, 64 bits, as hex.
-pub fn web.mem_etag(body: [u8]) -> str {
+pub fn artery.mem_etag(body: [u8]) -> str {
     let h: u64 = 0xcbf29ce484222325
     for i in 0..body.len() {
         h = (h ^ body[i].to_u64()).wrapping_mul(0x100000001b3)
@@ -169,12 +169,12 @@ pub fn web.mem_etag(body: [u8]) -> str {
 
 /// One page of `infos` as `list` would answer, with R2's paging and delimiter rules (the
 /// cursor here is the last key of the page before).
-pub fn web.r2_page(infos: Vec<web.ObjectInfo>, opts: web.R2List) -> web.R2Page {
+pub fn artery.r2_page(infos: Vec<artery.ObjectInfo>, opts: artery.R2List) -> artery.R2Page {
     let keys: Vec<str> = []
     for o in infos { if o.key.starts_with(opts.prefix) && o.key > opts.cursor { keys.push(o.key.clone()) } }
     keys.sort()
     let limit: u64 = if opts.limit == 0 { 1000 } else { opts.limit }
-    let page: web.R2Page = web.R2Page {}
+    let page: artery.R2Page = artery.R2Page {}
     let count: u64 = 0
     let last: str = ""
     for k in keys {
@@ -199,8 +199,8 @@ pub fn web.r2_page(infos: Vec<web.ObjectInfo>, opts: web.R2List) -> web.R2Page {
 /// What `serve` answers for `o`: 200 with the body, 304 when `If-None-Match` names its ETag,
 /// 206 for one `Range: bytes=a-b` (or `a-`, `-n`), 416 for a range past the end. HEAD gets
 /// the same headers (the shim drops bodies on HEAD).
-pub fn web.serve_object(req: web.Request, o: web.Object) -> web.Response {
-    let res: web.Response = web.Response { status: 200 }
+pub fn artery.serve_object(req: artery.Request, o: artery.Object) -> artery.Response {
+    let res: artery.Response = artery.Response { status: 200 }
     let tag: str = "\"${o.etag}\""
     res.headers.set("content-type", o.content_type)
     res.headers.set("etag", tag)
@@ -215,7 +215,7 @@ pub fn web.serve_object(req: web.Request, o: web.Object) -> web.Response {
         }
     }
     if req.header("range") is .Some(r) {
-        match web.parse_range(r, o.size) {
+        match artery.parse_range(r, o.size) {
             .Some((start, end)) => {
                 res.status = 206
                 res.headers.set("content-range", "bytes $start-$end/${o.size}")
@@ -224,9 +224,9 @@ pub fn web.serve_object(req: web.Request, o: web.Object) -> web.Response {
                 return res
             },
             .None => if r.trim().starts_with("bytes=") {
-                return web.Response {
+                return artery.Response {
                     status: 416,
-                    headers: { let h = web.Headers.new(); h.set("content-range", "bytes */${o.size}"); h },
+                    headers: { let h = artery.Headers.new(); h.set("content-range", "bytes */${o.size}"); h },
                 }
             },
         }
@@ -238,7 +238,7 @@ pub fn web.serve_object(req: web.Request, o: web.Object) -> web.Response {
 
 /// The first byte and last byte (inclusive) of `Range: bytes=...` over `size` bytes, or
 /// `.None` when it isn't one satisfiable range.
-pub fn web.parse_range(h: str, size: u64) -> Option<(u64, u64)> {
+pub fn artery.parse_range(h: str, size: u64) -> Option<(u64, u64)> {
     let h: str = h.trim()
     if !h.starts_with("bytes=") || h.contains(",") || size == 0 { return .None }
     let spec: str = h[6..h.len()].trim()
@@ -266,44 +266,44 @@ pub fn web.parse_range(h: str, size: u64) -> Option<(u64, u64)> {
 // An object is its info then its body (u32 length + bytes). A list page is truncated (u8),
 // cursor, object count, infos, prefix count, prefixes.
 
-priv fn rd_info(b: [u8], mut at: u64) -> web.ObjectInfo fails { std.Malformed } {
-    let key: str = web.wire_str(b, mut at)?
-    let etag: str = web.wire_str(b, mut at)?
-    let content_type: str = web.wire_str(b, mut at)?
-    let size: u64 = web.wire_u64(b, mut at)?
-    let uploaded: u64 = web.wire_u64(b, mut at)?
-    web.ObjectInfo { key, size, etag, content_type, uploaded }
+priv fn rd_info(b: [u8], mut at: u64) -> artery.ObjectInfo fails { std.Malformed } {
+    let key: str = artery.wire_str(b, mut at)?
+    let etag: str = artery.wire_str(b, mut at)?
+    let content_type: str = artery.wire_str(b, mut at)?
+    let size: u64 = artery.wire_u64(b, mut at)?
+    let uploaded: u64 = artery.wire_u64(b, mut at)?
+    artery.ObjectInfo { key, size, etag, content_type, uploaded }
 }
 
-pub fn web.decode_object_info(b: [u8]) -> web.ObjectInfo fails { std.Malformed } {
+pub fn artery.decode_object_info(b: [u8]) -> artery.ObjectInfo fails { std.Malformed } {
     let at: u64 = 0
     rd_info(b, mut at)?
 }
 
-pub fn web.decode_object(b: [u8]) -> web.Object fails { std.Malformed } {
+pub fn artery.decode_object(b: [u8]) -> artery.Object fails { std.Malformed } {
     let at: u64 = 0
-    let i: web.ObjectInfo = rd_info(b, mut at)?
-    let body: Vec<u8> = web.wire_bytes(b, mut at)?
-    web.Object { key: i.key, size: i.size, etag: i.etag, content_type: i.content_type, uploaded: i.uploaded, body }
+    let i: artery.ObjectInfo = rd_info(b, mut at)?
+    let body: Vec<u8> = artery.wire_bytes(b, mut at)?
+    artery.Object { key: i.key, size: i.size, etag: i.etag, content_type: i.content_type, uploaded: i.uploaded, body }
 }
 
-pub fn web.decode_r2_page(b: [u8]) -> web.R2Page fails { std.Malformed } {
+pub fn artery.decode_r2_page(b: [u8]) -> artery.R2Page fails { std.Malformed } {
     if b.len() < 1 { fail std.Malformed { at: 0 } }
     let at: u64 = 1
-    let page: web.R2Page = web.R2Page { truncated: b[0] != 0 }
-    page.cursor = web.wire_str(b, mut at)?
-    let n: u64 = web.wire_u32(b, mut at)?
+    let page: artery.R2Page = artery.R2Page { truncated: b[0] != 0 }
+    page.cursor = artery.wire_str(b, mut at)?
+    let n: u64 = artery.wire_u32(b, mut at)?
     for _ in 0..n { page.objects.push(rd_info(b, mut at)?) }
-    let np: u64 = web.wire_u32(b, mut at)?
-    for _ in 0..np { page.prefixes.push(web.wire_str(b, mut at)?) }
+    let np: u64 = artery.wire_u32(b, mut at)?
+    for _ in 0..np { page.prefixes.push(artery.wire_str(b, mut at)?) }
     page
 }
 
 /// The response `serve` hands the shim on the Worker: no body, and two marker headers saying
 /// which object to stream in (the key percent-encoded). The shim takes the markers off.
-pub fn web.r2_serve_marker(binding: str, key: str) -> web.Response {
-    let res: web.Response = web.Response { status: 200 }
+pub fn artery.r2_serve_marker(binding: str, key: str) -> artery.Response {
+    let res: artery.Response = artery.Response { status: 200 }
     res.headers.set("x-artery-r2-bucket", binding)
-    res.headers.set("x-artery-r2-key", web.url_encode(key))
+    res.headers.set("x-artery-r2-key", artery.url_encode(key))
     res
 }

@@ -1,8 +1,8 @@
 /// expect: line 1, col 13: </section> closes <div>
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <div>{title}</section>
     """)
 pub struct BadNesting {

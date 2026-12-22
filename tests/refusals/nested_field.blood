@@ -1,12 +1,12 @@
-/// expect: `nmae` is not a field of web.refusals.Owner (its fields: name)
-namespace web.refusals
+/// expect: `nmae` is not a field of artery.refusals.Owner (its fields: name)
+namespace artery.refusals
 
 pub struct Owner {
     name: str
 }
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <p>{owner.nmae}</p>
     """)
 pub struct BadPath {

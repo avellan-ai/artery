@@ -1,0 +1,6 @@
+/// `artery`: Artery's framework package. HTML building, compile-time templates, the router derive,
+/// the Worker-facing types (Request, Response, Headers) and bindings as services (KV, D1, R2,
+/// fetch, vars), with test layers. Pure Blood: nothing here talks to the host (see artery_host).
+Package {
+    name: "artery"
+}

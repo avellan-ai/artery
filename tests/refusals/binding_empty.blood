@@ -1,7 +1,7 @@
-/// expect: `Notes`'s @web.binding name is empty
-namespace web.refusals
+/// expect: `Notes`'s @artery.binding name is empty
+namespace artery.refusals
 
-@derive(web.Kv) @web.binding("")
-pub service web.refusals.Notes {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.Kv) @artery.binding("")
+pub service artery.refusals.Notes {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
 }

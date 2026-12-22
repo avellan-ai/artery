@@ -1,5 +1,5 @@
-/// expect: `Notes` declares no operations: list the ones it uses, from web.Kv's: fn get(key: str) -> Option<str> fails { web.BindingError };
-namespace web.refusals
+/// expect: `Notes` declares no operations: list the ones it uses, from artery.Kv's: fn get(key: str) -> Option<str> fails { artery.BindingError };
+namespace artery.refusals
 
-@derive(web.Kv) @web.binding("NOTES")
-pub service web.refusals.Notes {}
+@derive(artery.Kv) @artery.binding("NOTES")
+pub service artery.refusals.Notes {}

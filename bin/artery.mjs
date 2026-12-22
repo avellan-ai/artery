@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The artery CLI: Cloudflare Workers in Blood. A project is a Blood workspace whose app
-// package (app/) depends on Artery's `web` package; this tool copies the framework into
+// package (app/) depends on Artery's `artery` package; this tool copies the framework into
 // .artery/, writes the Worker's wasm entry, builds, and hands off to `cf` for dev and deploy.
 
 import { spawn, spawnSync } from "node:child_process";
@@ -84,7 +84,7 @@ const KINDS = { Kv: { type: "kv", what: "KV namespace", a: "a KV namespace", cf:
 	R2: { type: "r2", what: "R2 bucket", a: "an R2 bucket", cf: 'bindings.r2({ name: "<bucket>" })', wrangler: "r2_buckets" },
 	D1: { type: "d1", what: "D1 database", a: "a D1 database", cf: 'bindings.d1({ name: "<db>", id: "<database id>" })', wrangler: "d1_databases" } };
 
-// Every `@derive(web.Kv|R2|D1) @web.binding("NAME") pub service X` in app/ (tests aside), as
+// Every `@derive(artery.Kv|R2|D1) @artery.binding("NAME") pub service X` in app/ (tests aside), as
 // { service: "pkg.X", kind: "Kv", binding: "NAME", file }. A plain scan of the source, which
 // the compiler double-checks: a wrong guess here is a build error, not a silent gap.
 function bindingServices(root) {
@@ -97,9 +97,9 @@ function bindingServices(root) {
 		const item = /((?:@[\w.]+(?:\([^)]*\))?\s*)+)(?:pub\s+|priv\s+)?service\s+([A-Za-z_][\w.]*)/g;
 		for (let m; (m = item.exec(text)); ) {
 			const attrs = m[1];
-			const kind = /@derive\(([^)]*)\)/.exec(attrs)?.[1].split(",").map((x) => x.trim()).map((x) => /^web\.(Kv|R2|D1)$/.exec(x)?.[1]).find(Boolean);
+			const kind = /@derive\(([^)]*)\)/.exec(attrs)?.[1].split(",").map((x) => x.trim()).map((x) => /^artery\.(Kv|R2|D1)$/.exec(x)?.[1]).find(Boolean);
 			if (!kind) continue;
-			const binding = /@web\.binding\(\s*(?:name\s*:\s*)?"([^"]*)"\s*\)/.exec(attrs)?.[1];
+			const binding = /@artery\.binding\(\s*(?:name\s*:\s*)?"([^"]*)"\s*\)/.exec(attrs)?.[1];
 			if (binding === undefined) continue; // the compiler says what's missing
 			const service = m[2].includes(".") || !ns ? m[2] : `${ns}.${m[2]}`;
 			out.push({ service, kind, binding, file: path.join("app", rel) });
@@ -158,7 +158,7 @@ async function checkBindings(root, services) {
 		const k = KINDS[s.kind];
 		const have = cfg.bindings[s.binding];
 		if (have === k.type) continue;
-		const where = `${s.file}: ${s.service} is @web.binding("${s.binding}"), ${k.a}`;
+		const where = `${s.file}: ${s.service} is @artery.binding("${s.binding}"), ${k.a}`;
 		if (have) {
 			const other = Object.values(KINDS).find((x) => x.type === have)?.a ?? `a "${have}" binding`;
 			problems.push(`${where}, but ${s.binding} in ${cfg.file} is ${other}`);
@@ -173,7 +173,7 @@ async function checkBindings(root, services) {
 	if (problems.length) die(`binding names don't match ${cfg.file}:\n  ${problems.join("\n  ")}`);
 }
 
-// .artery/web and .artery/web_host are copies of this checkout's; .artery/worker is the wasm
+// .artery/artery and .artery/artery_host are copies of this checkout's; .artery/worker is the wasm
 // entry, a package of its own because its link flags (--allow-undefined) would break native tests.
 function prepare(root) {
 	const c = config(root);
@@ -181,7 +181,7 @@ function prepare(root) {
 	const live = c.services.map((x) => `${x.service}.Live, `).join("");
 	const dir = path.join(root, ".artery");
 	fs.mkdirSync(dir, { recursive: true });
-	for (const p of ["web", "web_host"]) {
+	for (const p of ["artery", "artery_host"]) {
 		try { if (fs.lstatSync(path.join(dir, p)).isSymbolicLink()) fs.rmSync(path.join(dir, p)); } catch {}
 		sync(path.join(ROOT, p), path.join(dir, p));
 	}
@@ -189,8 +189,8 @@ function prepare(root) {
 Package {
     name: "${c.package}_worker"
     deps: [
-        Dep { name: "web" }
-        Dep { name: "web_host", allow_ffi: true }
+        Dep { name: "artery" }
+        Dep { name: "artery_host", allow_ffi: true }
         Dep { name: "${c.package}" }
     ]
     ffi: Ffi {
@@ -205,8 +205,8 @@ namespace ${c.package}.worker
 
 @export("artery_handle")
 pub fn artery_handle(req: [u8]) -> u32 {
-    provide { web.host.Worker, ${live}${c.layer} } {
-        web.host.respond(${c.app}.handle(web.host.request(req)))
+    provide { artery.host.Worker, ${live}${c.layer} } {
+        artery.host.respond(${c.app}.handle(artery.host.request(req)))
     }
     0
 }

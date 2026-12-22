@@ -3,8 +3,8 @@
 ///
 ///     method, url, header count, (name, value)*, body
 ///
-/// Response headers go back as `name: value\n` lines (`web.Headers` refuses line breaks).
-namespace web
+/// Response headers go back as `name: value\n` lines (`artery.Headers` refuses line breaks).
+namespace artery
 
 priv fn read_u32(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
     if at + 4 > b.len() { fail std.Malformed { at } }
@@ -22,12 +22,12 @@ priv fn read_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
 }
 
 /// The request in `b`, as the shim wrote it.
-pub fn web.decode_request(b: [u8]) -> web.Request fails { std.Malformed } {
+pub fn artery.decode_request(b: [u8]) -> artery.Request fails { std.Malformed } {
     let at: u64 = 0
     let method: str = read_str(b, mut at)?
     let url: str = read_str(b, mut at)?
     let count: u64 = read_u32(b, mut at)?
-    let headers: web.Headers = web.Headers.new()
+    let headers: artery.Headers = artery.Headers.new()
     for _ in 0..count {
         let name: str = read_str(b, mut at)?
         let value: str = read_str(b, mut at)?
@@ -36,7 +36,7 @@ pub fn web.decode_request(b: [u8]) -> web.Request fails { std.Malformed } {
     let n: u64 = read_u32(b, mut at)?
     if at + n > b.len() { fail std.Malformed { at } }
     let body: Vec<u8> = b[at..at + n].to_vec()
-    web.Request { method, url, headers, body }
+    artery.Request { method, url, headers, body }
 }
 
 priv fn put_str(mut out: std.bytes.Bytes, s: [u8]) {
@@ -45,7 +45,7 @@ priv fn put_str(mut out: std.bytes.Bytes, s: [u8]) {
 }
 
 /// `r` as the bytes `decode_request` reads (the shim's format), for tests and tools.
-pub fn web.encode_request(r: web.Request) -> std.bytes.Bytes {
+pub fn artery.encode_request(r: artery.Request) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     put_str(mut out, r.method)
     put_str(mut out, r.url)
@@ -60,7 +60,7 @@ pub fn web.encode_request(r: web.Request) -> std.bytes.Bytes {
 }
 
 /// `h` as `name: value\n` lines.
-pub fn web.encode_headers(h: web.Headers) -> str {
+pub fn artery.encode_headers(h: artery.Headers) -> str {
     let out: str = ""
     for i in 0..h.len() {
         let (k, v) = h.at(i)

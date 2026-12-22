@@ -1,8 +1,8 @@
 /// expect: `hello`'s parameter `who` is not in its path "/hello/{name}"
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Routes)
-pub service web.refusals.BadRoutes2 {
-    @web.get("/hello/{name}")
+@derive(artery.Routes)
+pub service artery.refusals.BadRoutes2 {
+    @artery.get("/hello/{name}")
     fn hello(name: str, who: str) -> str
 }

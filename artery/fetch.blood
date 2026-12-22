@@ -1,0 +1,71 @@
+/// Outgoing HTTP as a service. A request out is a `artery.Request` and the answer a `artery.Response`,
+/// the same types a handler gets and returns:
+///
+///     let res = artery.Fetch.send(artery.Request { url: "https://api.example.com/x" })?
+///     let res = artery.fetch_url("https://api.example.com/x")?
+///
+/// On the Worker, `artery.Fetch.Live` (artery_host) calls the global `fetch`. In tests, `artery.Fetch.Fake`
+/// answers each URL with what a test set (`artery.FetchControl.reply`) and keeps what was sent.
+namespace artery
+
+pub service artery.Fetch {
+    fn send(req: artery.Request) -> artery.Response fails { artery.BindingError };
+}
+
+/// A GET of `url`.
+pub fn artery.fetch_url(url: str) -> artery.Response needs { artery.Fetch } fails { artery.BindingError } {
+    artery.Fetch.send(artery.Request { method: "GET", url: url.clone() })?
+}
+
+/// Lets a test set what `artery.Fetch.Fake` answers and see what was sent.
+pub service artery.FetchControl {
+    /// A request for exactly `url` answers `res`.
+    fn reply(url: str, res: artery.Response);
+    /// Every request so far, in order.
+    fn sent() -> Vec<artery.Request>;
+}
+
+priv struct FetchFakeState {
+    replies: Vec<(str, artery.Response)>
+    sent: Vec<artery.Request>
+}
+
+/// Outgoing HTTP for tests: canned answers by URL; any other URL fails as the network would.
+pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
+    let state: std.sync.Shared<std.sync.Mutex<FetchFakeState>> =
+        std.sync.Shared.new_mutex<FetchFakeState>(FetchFakeState { replies: [], sent: [] })
+    fn send(req: artery.Request) -> artery.Response fails { artery.BindingError } {
+        let got: Option<artery.Response> = .None
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
+            st.sent.push(req.clone())
+            for r in st.replies { if r.0 == req.url { got = .Some(r.1.clone()) } }
+        }
+        match got {
+            .Some(res) => res,
+            .None => fail artery.BindingError { binding: "fetch", reason: "no fake reply for ${req.url}" },
+        }
+    }
+    fn reply(url: str, res: artery.Response) {
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => st.replies.push((url.clone(), res.clone())) }
+    }
+    fn sent() -> Vec<artery.Request> {
+        let out: Vec<artery.Request> = []
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => out = st.sent.clone() }
+        out
+    }
+}
+
+/// A response as the shim sends it back: u32 status, headers as `name: value\n` lines
+/// (u32 length + text), body (u32 length + bytes).
+pub fn artery.decode_response(b: [u8]) -> artery.Response fails { std.Malformed } {
+    let at: u64 = 0
+    let status: u64 = artery.wire_u32(b, mut at)?
+    let lines: str = artery.wire_str(b, mut at)?
+    let body: Vec<u8> = artery.wire_bytes(b, mut at)?
+    let headers: artery.Headers = artery.Headers.new()
+    for line in lines.split("\n") {
+        let i: u64 = line.find(": ") ?? line.len()
+        if i > 0 && i < line.len() { headers.add(line[0..i].clone(), line[i + 2..].clone()) }
+    }
+    artery.Response { status: status.to_u16(), headers, body: std.bytes.Bytes.from_vec(body) }
+}

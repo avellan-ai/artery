@@ -1,0 +1,161 @@
+namespace artery
+
+@derive(artery.Kv) @artery.binding("NOTES")
+pub service artery.tests.Notes {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+    fn put_with(key: str, value: str, opts: artery.KvPut) fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.KvList) -> artery.KvPage fails { artery.BindingError };
+}
+
+/// Read-only: only `get`.
+@derive(artery.Kv)
+@artery.binding("CACHE")
+pub service artery.tests.Cache {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+}
+
+/// Another service over the same namespace as Cache sees the same data.
+@derive(artery.Kv) @artery.binding("CACHE")
+pub service artery.tests.CacheWriter {
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
+@derive(artery.R2) @artery.binding("PHOTOS")
+pub service artery.tests.Photos {
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
+    fn delete(key: str) fails { artery.BindingError };
+    fn list(opts: artery.R2List) -> artery.R2Page fails { artery.BindingError };
+    fn serve(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
+}
+
+@derive(artery.D1) @artery.binding("DB")
+pub service artery.tests.Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+priv fn kv_roundtrip() -> str needs { artery.tests.Notes } fails { artery.BindingError } {
+    let before: str = artery.tests.Notes.get("n1")? ?? "(none)"
+    artery.tests.Notes.put("n1", "first")?
+    let after: str = artery.tests.Notes.get("n1")? ?? "(none)"
+    artery.tests.Notes.delete("n1")?
+    let gone: str = artery.tests.Notes.get("n1")? ?? "(none)"
+    "$before $after $gone"
+}
+
+test "kv service: get, put, delete" {
+    provide { artery.Testing, artery.tests.Notes.Memory } {
+        assert kv_roundtrip()? == "(none) first (none)"
+    }
+}
+
+test "kv services keep to their own namespace" {
+    provide { artery.Testing, artery.tests.Notes.Memory, artery.tests.Cache.Memory, artery.tests.CacheWriter.Memory } {
+        artery.tests.Notes.put("k", "notes")?
+        assert artery.tests.Cache.get("k")? is .None
+        artery.tests.CacheWriter.put("k", "cache")?
+        assert artery.tests.Cache.get("k")? == .Some("cache") && artery.tests.Notes.get("k")? == .Some("notes")
+    }
+}
+
+test "kv list: prefix, order, pages" {
+    provide { artery.Testing, artery.tests.Notes.Memory } {
+        for k in ["s:3", "s:1", "t:1", "s:2"] { artery.tests.Notes.put(k, "v")? }
+        artery.tests.Notes.put_with("s:4", "v", expiration_ttl: 60)?
+        let all = artery.tests.Notes.list(.{})?
+        assert all.keys == ["s:1", "s:2", "s:3", "s:4", "t:1"] && all.complete
+        let p1 = artery.tests.Notes.list(prefix: "s:", limit: 3)?
+        assert p1.keys == ["s:1", "s:2", "s:3"] && !p1.complete
+        let p2 = artery.tests.Notes.list(prefix: "s:", limit: 3, cursor: p1.cursor)?
+        assert p2.keys == ["s:4"] && p2.complete
+    }
+}
+
+test "r2 service: put, get, head, delete" {
+    provide { artery.Testing, artery.tests.Photos.Memory } {
+        let info = artery.tests.Photos.put("a.txt", b"hello", "text/plain")?
+        assert info.size == 5 && info.etag.len() == 16 && info.key == "a.txt"
+        let o = artery.tests.Photos.get("a.txt")? ?? artery.Object {}
+        assert o.content_type == "text/plain" && o.body == b"hello" && o.text() == "hello" && o.etag == info.etag
+        let h = artery.tests.Photos.head("a.txt")? ?? artery.ObjectInfo {}
+        assert h.size == 5 && h.content_type == "text/plain"
+        artery.tests.Photos.delete("a.txt")?
+        assert artery.tests.Photos.get("a.txt")? is .None && artery.tests.Photos.head("a.txt")? is .None
+    }
+}
+
+test "r2 list: prefix, delimiter, pages" {
+    provide { artery.Testing, artery.tests.Photos.Memory } {
+        for k in ["2026/a.jpg", "2026/b.jpg", "2026/x/c.jpg", "2025/d.jpg", "top.txt"] {
+            let _ = artery.tests.Photos.put(k, b"x", "image/jpeg")?
+        }
+        let p = artery.tests.Photos.list(prefix: "2026/", delimiter: "/")?
+        assert p.objects.len() == 2 && p.objects[0].key == "2026/a.jpg" && p.prefixes == ["2026/x/"] && !p.truncated
+        let first = artery.tests.Photos.list(limit: 2)?
+        assert first.objects.len() == 2 && first.objects[0].key == "2025/d.jpg" && first.truncated
+        let rest = artery.tests.Photos.list(cursor: first.cursor)?
+        assert rest.objects.len() == 3 && !rest.truncated
+    }
+}
+
+test "r2 serve: body, 304, ranges, 404" {
+    provide { artery.Testing, artery.tests.Photos.Memory } {
+        let info = artery.tests.Photos.put("f.txt", b"0123456789", "text/plain")?
+        let r = artery.tests.Photos.serve(artery.Request.of("GET", "/f.txt"), "f.txt")?
+        assert r.status == 200 && r.text_body() == "0123456789" && r.headers.get("content-type") == .Some("text/plain")
+        assert r.headers.get("etag") == .Some("\"${info.etag}\"") && r.headers.get("content-length") == .Some("10")
+        let cond = artery.Request.of("GET", "/f.txt")
+        cond.headers.set("if-none-match", "\"${info.etag}\"")
+        assert artery.tests.Photos.serve(cond, "f.txt")?.status == 304
+        let ranged = artery.Request.of("GET", "/f.txt")
+        ranged.headers.set("range", "bytes=2-4")
+        let p = artery.tests.Photos.serve(ranged, "f.txt")?
+        assert p.status == 206 && p.text_body() == "234" && p.headers.get("content-range") == .Some("bytes 2-4/10")
+        ranged.headers.set("range", "bytes=-3")
+        assert artery.tests.Photos.serve(ranged, "f.txt")?.text_body() == "789"
+        ranged.headers.set("range", "bytes=7-")
+        assert artery.tests.Photos.serve(ranged, "f.txt")?.text_body() == "789"
+        ranged.headers.set("range", "bytes=20-30")
+        assert artery.tests.Photos.serve(ranged, "f.txt")?.status == 416
+        assert artery.tests.Photos.serve(artery.Request.of("GET", "/"), "nope")?.status == 404
+    }
+}
+
+test "range headers parse" {
+    assert artery.parse_range("bytes=0-0", 5) == .Some((0, 0))
+    assert artery.parse_range("bytes=3-99", 5) == .Some((3, 4))
+    assert artery.parse_range("bytes=-99", 5) == .Some((0, 4))
+    assert artery.parse_range("bytes=5-", 5) is .None
+    assert artery.parse_range("bytes=1-2,4-5", 5) is .None
+    assert artery.parse_range("items=1-2", 5) is .None
+    assert artery.parse_range("bytes=x-2", 5) is .None
+}
+
+test "d1 service: fake answers and log" {
+    provide { artery.Testing, artery.tests.Db.Memory } {
+        artery.D1Control.answer("SELECT id, title FROM notes", [
+            artery.Row.of(["id", "title"], [artery.Value.Int { value: 1 }, artery.Value.Text { value: "first" }]),
+        ])
+        let rows = artery.tests.Db.query("SELECT id, title FROM notes", [])?
+        assert rows.len() == 1 && rows[0].int("id") == 1 && rows[0].text("title") == "first"
+        assert rows[0].is_null("nope")
+        let r = artery.tests.Db.run("INSERT INTO notes (title) VALUES (?)", [artery.Value.Text { value: "x" }])?
+        assert r.changes == 1
+        assert artery.D1Control.log() == ["SELECT id, title FROM notes", "INSERT INTO notes (title) VALUES (?) [\"x\"]"]
+    }
+}
+
+test "vars memory" {
+    provide { artery.Testing } {
+        artery.VarsControl.set("GREETING", "hi")
+        assert (artery.Vars.get("GREETING") ?? "") == "hi" && artery.Vars.get("NOPE") is .None
+    }
+}
+
+test "percent-encoding a key" {
+    assert artery.url_encode("a b/é~") == "a%20b%2F%C3%A9~"
+}

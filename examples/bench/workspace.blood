@@ -1,2 +1,2 @@
 // app/ is yours; .artery/ is written by artery (links to the framework, and the Worker's entry).
-Workspace { members: ["app", ".artery/web", ".artery/web_host", ".artery/worker"] }
+Workspace { members: ["app", ".artery/artery", ".artery/artery_host", ".artery/worker"] }

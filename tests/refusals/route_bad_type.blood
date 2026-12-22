@@ -1,8 +1,8 @@
 /// expect: `page`'s parameter `n` is a type routes cannot fill
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Routes)
-pub service web.refusals.BadRoutes4 {
-    @web.get("/page/{n}")
+@derive(artery.Routes)
+pub service artery.refusals.BadRoutes4 {
+    @artery.get("/page/{n}")
     fn page(n: bool) -> str
 }

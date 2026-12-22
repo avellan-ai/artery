@@ -1,7 +1,7 @@
 /// expect: `home` needs a route attribute
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Routes)
-pub service web.refusals.BadRoutes3 {
-    fn home() -> web.Response
+@derive(artery.Routes)
+pub service artery.refusals.BadRoutes3 {
+    fn home() -> artery.Response
 }

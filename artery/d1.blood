@@ -1,0 +1,257 @@
+/// Cloudflare D1 (SQLite), one service per database:
+///
+///     @derive(artery.D1) @artery.binding("DB")
+///     pub service Db {
+///         fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+///         fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+///     }
+///
+///     let rows = Db.query("SELECT id, title FROM notes WHERE id = ?", [artery.Value.Int { value: id }])?
+///     for row in rows { row.text("title") }
+///     let r = Db.run("INSERT INTO notes (title) VALUES (?)", [artery.Value.Text { value: title }])?
+///
+/// `Db.Live` calls `env.DB.prepare(sql).bind(...)` on the Worker. `Db.Memory` goes to
+/// `artery.D1Memory.Fake` (in `artery.Testing`), which is not a SQL engine: it answers each statement
+/// with the rows a test set for it (`artery.D1Control.answer`) and logs what ran (`artery.D1Control.log`).
+namespace artery
+
+/// A value bound to a statement, or read from a row.
+@derive(Eq)
+pub enum artery.Value {
+    Null,
+    Int { value: i64 },
+    Real { value: f64 },
+    Text { value: str },
+    Blob { value: Vec<u8> },
+}
+
+/// One result row: its values in column order.
+pub struct artery.Row {
+    pub columns: Vec<str>
+    pub values: Vec<artery.Value>
+}
+
+/// What `run` reports: rows changed, and the last inserted rowid.
+pub struct artery.D1Run {
+    pub changes: u64 = 0
+    pub last_row_id: i64 = 0
+}
+
+/// A D1 database as a service; see the namespace doc above.
+@deriver(
+    artery.derive_d1,
+    attr_owner: artery.binding,
+    outputs: ["layer {T}.Live", "layer {T}.Memory"],
+    uses: [artery.binding, artery.D1Host, artery.D1Memory],
+)
+pub trait D1 {}
+
+/// Every D1 database on the Worker, by binding name. For derived layers: an app names its own
+/// `@derive(artery.D1)` services. `artery.D1Host.Live` is in artery_host.
+pub service artery.D1Host {
+    /// The rows `sql` (with `?` placeholders bound to `params`) returns.
+    fn query(binding: str, sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    /// Runs a statement that returns no rows (INSERT, UPDATE, DELETE, DDL).
+    fn run(binding: str, sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+/// The same operations for `.Memory` layers; `artery.D1Memory.Fake` implements it.
+pub service artery.D1Memory {
+    fn query(binding: str, sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(binding: str, sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+/// The value in column `name` (`Null` when there is no such column).
+pub fn artery.Row.get(r: artery.Row, name: str) -> artery.Value {
+    for i in 0..r.columns.len() {
+        if r.columns[i] == name && i < r.values.len() { return r.values[i].clone() }
+    }
+    artery.Value.Null
+}
+
+/// Column `name` as text: text as is, numbers in decimal, `""` for null or a blob.
+pub fn artery.Row.text(r: artery.Row, name: str) -> str {
+    match r.get(name) {
+        artery.Value.Text { value } => value,
+        artery.Value.Int { value } => "$value",
+        _ => "",
+    }
+}
+
+/// Column `name` as an integer (0 for null or a non-integer).
+pub fn artery.Row.int(r: artery.Row, name: str) -> i64 {
+    match r.get(name) {
+        artery.Value.Int { value } => value,
+        _ => 0,
+    }
+}
+
+/// Whether column `name` is null (or missing).
+pub fn artery.Row.is_null(r: artery.Row, name: str) -> bool {
+    r.get(name) is artery.Value.Null
+}
+
+/// A row for tests and fakes: `artery.Row.of(["id", "title"], [artery.Value.Int(1), artery.Value.Text("hi")])`.
+pub fn artery.Row.of(columns: Vec<str>, values: Vec<artery.Value>) -> artery.Row {
+    artery.Row { columns: columns.clone(), values: values.clone() }
+}
+
+/// Lets a test set what `artery.D1Memory.Fake` answers and read what ran.
+pub service artery.D1Control {
+    /// `query` of exactly `sql` (any binding, any params) answers `rows`.
+    fn answer(sql: str, rows: Vec<artery.Row>);
+    /// Every statement so far, as `sql [params]`, in order.
+    fn log() -> Vec<str>;
+}
+
+priv struct D1FakeState {
+    answers: Map<str, Vec<artery.Row>>
+    log: Vec<str>
+}
+
+/// A D1 stand-in for tests: no SQL engine, just canned answers and a log.
+pub layer artery.D1Memory.Fake: artery.D1Memory, artery.D1Control {
+    let state: std.sync.Shared<std.sync.Mutex<D1FakeState>> =
+        std.sync.Shared.new_mutex<D1FakeState>(D1FakeState { answers: Map.new(), log: [] })
+    fn query(binding: str, sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError } {
+        let _ = binding
+        let got: Vec<artery.Row> = []
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st =>
+            st.log.push(artery.d1_describe(sql, params))
+            got = st.answers.lookup(sql) ?? []
+        }
+        got
+    }
+    fn run(binding: str, sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError } {
+        let _ = binding
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => st.log.push(artery.d1_describe(sql, params)) }
+        artery.D1Run { changes: 1 }
+    }
+    fn answer(sql: str, rows: Vec<artery.Row>) {
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => st.answers.insert(sql.clone(), rows.clone()) }
+    }
+    fn log() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => out = st.log.clone() }
+        out
+    }
+}
+
+/// `sql [p1, p2]`, for the fake's log.
+pub fn artery.d1_describe(sql: str, params: Vec<artery.Value>) -> str {
+    let ps: Vec<str> = []
+    for p in params {
+        ps.push(match p {
+            artery.Value.Null => "null",
+            artery.Value.Int { value } => "$value",
+            artery.Value.Real { .. } => "real",
+            artery.Value.Text { value } => "\"$value\"",
+            artery.Value.Blob { value } => "blob(${value.len()})",
+        })
+    }
+    if ps.len() == 0 { sql.clone() } else { "$sql [${std.text.join(ps, ", ")}]" }
+}
+
+// ── Wire format (the shim's side is js/shim.mjs) ──────────────────────────────────────────
+//
+// A value is a tag byte then its payload: 0 null; 1 int, i64 LE; 2 real, f64 bits LE; 3 text and
+// 4 blob, u32 LE length then bytes. Params cross as u32 count then values; rows come back as
+// u32 column count, columns (u32 length + UTF-8), u32 row count, then values row by row. A run
+// comes back as changes (u64 LE) and last rowid (i64 LE).
+
+priv fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn artery.encode_values(values: Vec<artery.Value>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(values.len().to_u32())
+    for v in values {
+        match v {
+            artery.Value.Null => out.push_byte(0),
+            artery.Value.Int { value } => { out.push_byte(1); put_u64(mut out, value.to_u64()) },
+            artery.Value.Real { value } => { out.push_byte(2); put_u64(mut out, value.to_bits()) },
+            artery.Value.Text { value } => { out.push_byte(3); out.push_u32_le(value.len().to_u32()); out.push_str(value) },
+            artery.Value.Blob { value } => { out.push_byte(4); out.push_u32_le(value.len().to_u32()); out.push_bytes(value) },
+        }
+    }
+    out
+}
+
+priv fn rd_u8(b: [u8], mut at: u64) -> u8 fails { std.Malformed } {
+    if at + 1 > b.len() { fail std.Malformed { at } }
+    let v: u8 = b[at]
+    at += 1
+    v
+}
+
+pub fn artery.wire_u32(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at + 4 > b.len() { fail std.Malformed { at } }
+    let v: u64 = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+    at += 4
+    v
+}
+
+pub fn artery.wire_u64(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let lo: u64 = artery.wire_u32(b, mut at)?
+    let hi: u64 = artery.wire_u32(b, mut at)?
+    lo | (hi << 32)
+}
+
+pub fn artery.wire_bytes(b: [u8], mut at: u64) -> Vec<u8> fails { std.Malformed } {
+    let n: u64 = artery.wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let v: Vec<u8> = b[at..at + n].to_vec()
+    at += n
+    v
+}
+
+pub fn artery.wire_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let n: u64 = artery.wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let s: str = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+priv fn rd_value(b: [u8], mut at: u64) -> artery.Value fails { std.Malformed } {
+    let start: u64 = at
+    match rd_u8(b, mut at)? {
+        0 => artery.Value.Null,
+        1 => artery.Value.Int { value: artery.wire_u64(b, mut at)?.to_i64() },
+        2 => artery.Value.Real { value: std.f64.from_bits(artery.wire_u64(b, mut at)?) },
+        3 => artery.Value.Text { value: artery.wire_str(b, mut at)? },
+        4 => artery.Value.Blob { value: artery.wire_bytes(b, mut at)? },
+        _ => fail std.Malformed { at: start },
+    }
+}
+
+pub fn artery.decode_values(b: [u8]) -> Vec<artery.Value> fails { std.Malformed } {
+    let at: u64 = 0
+    let n: u64 = artery.wire_u32(b, mut at)?
+    let out: Vec<artery.Value> = []
+    for _ in 0..n { out.push(rd_value(b, mut at)?) }
+    out
+}
+
+pub fn artery.decode_rows(b: [u8]) -> Vec<artery.Row> fails { std.Malformed } {
+    let at: u64 = 0
+    let ncols: u64 = artery.wire_u32(b, mut at)?
+    let columns: Vec<str> = []
+    for _ in 0..ncols { columns.push(artery.wire_str(b, mut at)?) }
+    let nrows: u64 = artery.wire_u32(b, mut at)?
+    let rows: Vec<artery.Row> = []
+    for _ in 0..nrows {
+        let values: Vec<artery.Value> = []
+        for _ in 0..ncols { values.push(rd_value(b, mut at)?) }
+        rows.push(artery.Row { columns: columns.clone(), values })
+    }
+    rows
+}
+
+pub fn artery.decode_run(b: [u8]) -> artery.D1Run fails { std.Malformed } {
+    let at: u64 = 0
+    let changes: u64 = artery.wire_u64(b, mut at)?
+    let last: u64 = artery.wire_u64(b, mut at)?
+    artery.D1Run { changes, last_row_id: last.to_i64() }
+}

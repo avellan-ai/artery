@@ -1,8 +1,8 @@
 /// expect: `{draft}` is a bool; test it with {#if draft} instead of writing it
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <p>{draft}</p>
     """)
 pub struct BadBool {

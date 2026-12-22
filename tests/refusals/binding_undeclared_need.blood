@@ -1,17 +1,17 @@
-/// expect: this call needs `web.refusals.Notes`, which the enclosing definition does not hold
-namespace web.refusals
+/// expect: this call needs `artery.refusals.Notes`, which the enclosing definition does not hold
+namespace artery.refusals
 
-@derive(web.Kv) @web.binding("NOTES")
-pub service web.refusals.Notes {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.Kv) @artery.binding("NOTES")
+pub service artery.refusals.Notes {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
 }
 
-@derive(web.Kv) @web.binding("SECRETS")
-pub service web.refusals.Secrets {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.Kv) @artery.binding("SECRETS")
+pub service artery.refusals.Secrets {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
 }
 
 /// Holds Secrets, not Notes: reading NOTES here is refused.
-pub fn web.refusals.peek(key: str) -> str needs { web.refusals.Secrets } fails { web.BindingError } {
-    web.refusals.Notes.get(key)? ?? ""
+pub fn artery.refusals.peek(key: str) -> str needs { artery.refusals.Secrets } fails { artery.BindingError } {
+    artery.refusals.Notes.get(key)? ?? ""
 }

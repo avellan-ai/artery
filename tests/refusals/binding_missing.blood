@@ -1,7 +1,7 @@
-/// expect: `@derive(web.Kv)` on `Notes` needs the Worker binding it is: write @web.binding("NAME")
-namespace web.refusals
+/// expect: `@derive(artery.Kv)` on `Notes` needs the Worker binding it is: write @artery.binding("NAME")
+namespace artery.refusals
 
-@derive(web.Kv)
-pub service web.refusals.Notes {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.Kv)
+pub service artery.refusals.Notes {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
 }

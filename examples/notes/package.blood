@@ -2,6 +2,6 @@
 Package {
     name: "notes"
     deps: [
-        Dep { name: "web" }
+        Dep { name: "artery" }
     ]
 }

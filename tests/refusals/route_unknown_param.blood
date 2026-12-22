@@ -1,8 +1,8 @@
 /// expect: `note`'s path "/notes/{id}" has {id}, but `note` has no parameter `id`
-namespace web.refusals
+namespace artery.refusals
 
-@derive(web.Routes)
-pub service web.refusals.BadRoutes {
-    @web.get("/notes/{id}")
-    fn note(nid: web.Request) -> web.Response
+@derive(artery.Routes)
+pub service artery.refusals.BadRoutes {
+    @artery.get("/notes/{id}")
+    fn note(nid: artery.Request) -> artery.Response
 }

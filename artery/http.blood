@@ -1,19 +1,19 @@
 /// The request a Worker is given and the response it answers with, as plain data, plus
 /// path routing. Nothing here talks to the host, so a handler is tested by building a
-/// `web.Request` and reading the `web.Response` it returns.
-namespace web
+/// `artery.Request` and reading the `artery.Response` it returns.
+namespace artery
 
 /// Header names and values, in order, names matched ASCII case-insensitively.
-pub struct web.Headers {
+pub struct artery.Headers {
     priv items: Vec<(str, str)>
 }
 
-pub fn web.Headers.new() -> web.Headers {
-    web.Headers { items: [] }
+pub fn artery.Headers.new() -> artery.Headers {
+    artery.Headers { items: [] }
 }
 
 /// The first value of `name`.
-pub fn web.Headers.get(h: web.Headers, name: str) -> Option<str> {
+pub fn artery.Headers.get(h: artery.Headers, name: str) -> Option<str> {
     for kv in h.items {
         if std.bytes.eq_ignore_ascii_case(kv.0, 0, kv.0.len(), name) && kv.0.len() == name.len() { return .Some(kv.1.clone()) }
     }
@@ -22,41 +22,41 @@ pub fn web.Headers.get(h: web.Headers, name: str) -> Option<str> {
 
 /// Adds `name: value`, keeping any earlier value. Refuses (drops) a name or value holding a
 /// line break, so a value cannot add a header of its own.
-pub fn web.Headers.add(mut h: web.Headers, name: str, value: str) {
+pub fn artery.Headers.add(mut h: artery.Headers, name: str, value: str) {
     if name.contains("\n") || name.contains("\r") || value.contains("\n") || value.contains("\r") || name.contains(":") { return }
     h.items.push((name.clone(), value.clone()))
 }
 
 /// Sets `name` to `value`, replacing every earlier value.
-pub fn web.Headers.set(mut h: web.Headers, name: str, value: str) {
+pub fn artery.Headers.set(mut h: artery.Headers, name: str, value: str) {
     h.items.retain { kv => !(kv.0.len() == name.len() && std.bytes.eq_ignore_ascii_case(kv.0, 0, kv.0.len(), name)) }
     h.add(name, value)
 }
 
-pub fn web.Headers.len(h: web.Headers) -> u64 {
+pub fn artery.Headers.len(h: artery.Headers) -> u64 {
     h.items.len()
 }
 
 /// The `i`th header, for writing them out.
-pub fn web.Headers.at(h: web.Headers, i: u64) -> (str, str) {
+pub fn artery.Headers.at(h: artery.Headers, i: u64) -> (str, str) {
     h.items[i].clone()
 }
 
-pub struct web.Request {
+pub struct artery.Request {
     pub method: str = "GET"
     /// The whole URL, as the Worker got it (`https://host/path?query`).
     pub url: str = "http://localhost/"
-    pub headers: web.Headers = web.Headers.new()
+    pub headers: artery.Headers = artery.Headers.new()
     pub body: Vec<u8> = []
 }
 
 /// A request for tests: `method` and `path` (with any `?query`) on http://localhost.
-pub fn web.Request.of(method: str, path: str) -> web.Request {
-    web.Request { method: method.clone(), url: "http://localhost$path" }
+pub fn artery.Request.of(method: str, path: str) -> artery.Request {
+    artery.Request { method: method.clone(), url: "http://localhost$path" }
 }
 
 /// The path, still percent-encoded, without the query (`/hello/you`).
-pub fn web.Request.path(r: web.Request) -> str {
+pub fn artery.Request.path(r: artery.Request) -> str {
     let u: str = r.url
     let start: u64 = 0
     let scheme: u64 = u.find("://") ?? u.len()
@@ -71,7 +71,7 @@ pub fn web.Request.path(r: web.Request) -> str {
 }
 
 /// The query string without its `?`, still encoded.
-pub fn web.Request.query_string(r: web.Request) -> str {
+pub fn artery.Request.query_string(r: artery.Request) -> str {
     let q: u64 = r.url.find("?") ?? r.url.len()
     if q >= r.url.len() { return "" }
     let end: u64 = r.url.find_from("#", q) ?? r.url.len()
@@ -79,43 +79,43 @@ pub fn web.Request.query_string(r: web.Request) -> str {
 }
 
 /// The first query parameter `name`, decoded (`+` is a space).
-pub fn web.Request.query(r: web.Request, name: str) -> Option<str> {
-    web.form_param(r.query_string(), name)
+pub fn artery.Request.query(r: artery.Request, name: str) -> Option<str> {
+    artery.form_param(r.query_string(), name)
 }
 
 /// The first field `name` of an `application/x-www-form-urlencoded` body.
-pub fn web.Request.form(r: web.Request, name: str) -> Option<str> {
-    web.form_param(r.text(), name)
+pub fn artery.Request.form(r: artery.Request, name: str) -> Option<str> {
+    artery.form_param(r.text(), name)
 }
 
 /// The first `name=value` pair of urlencoded `text` named `name`, decoded.
-pub fn web.form_param(text: str, name: str) -> Option<str> {
+pub fn artery.form_param(text: str, name: str) -> Option<str> {
     for pair in text.split("&") {
         let eq: u64 = pair.find("=") ?? pair.len()
-        let k: str = web.url_decode(pair[0..eq].clone(), true)
+        let k: str = artery.url_decode(pair[0..eq].clone(), true)
         if k == name {
-            return .Some(if eq < pair.len() { web.url_decode(pair[eq + 1..].clone(), true) } else { "" })
+            return .Some(if eq < pair.len() { artery.url_decode(pair[eq + 1..].clone(), true) } else { "" })
         }
     }
     .None
 }
 
-pub fn web.Request.header(r: web.Request, name: str) -> Option<str> {
+pub fn artery.Request.header(r: artery.Request, name: str) -> Option<str> {
     r.headers.get(name)
 }
 
 /// The body as text (invalid UTF-8 replaced).
-pub fn web.Request.text(r: web.Request) -> str {
+pub fn artery.Request.text(r: artery.Request) -> str {
     std.text.from_utf8_lossy(r.body)
 }
 
 /// Path parameters a route captured: `{name}` segments, and `*` as `"*"`.
-pub struct web.Params {
+pub struct artery.Params {
     priv items: Vec<(str, str)>
 }
 
 /// The decoded value of `{name}`, or empty when the route has no such segment.
-pub fn web.Params.get(p: web.Params, name: str) -> str {
+pub fn artery.Params.get(p: artery.Params, name: str) -> str {
     for kv in p.items {
         if kv.0 == name { return kv.1.clone() }
     }
@@ -125,14 +125,14 @@ pub fn web.Params.get(p: web.Params, name: str) -> str {
 /// `r`'s parameters when its method is `method` (HEAD also matches GET) and its path matches
 /// `pattern`: literal segments, `{name}` for one segment, and a final `{*name}` (or `*`) for the
 /// rest.
-pub fn web.Request.route(r: web.Request, method: str, pattern: str) -> Option<web.Params> {
+pub fn artery.Request.route(r: artery.Request, method: str, pattern: str) -> Option<artery.Params> {
     let m_ok: bool = r.method == method || (method == "GET" && r.method == "HEAD")
     if !m_ok { return .None }
-    web.match_path(pattern, r.path())
+    artery.match_path(pattern, r.path())
 }
 
 /// `path`'s parameters when it matches `pattern`.
-pub fn web.match_path(pattern: str, path: str) -> Option<web.Params> {
+pub fn artery.match_path(pattern: str, path: str) -> Option<artery.Params> {
     let pat: Vec<str> = pattern.split("/")
     let got: Vec<str> = path.split("/")
     let items: Vec<(str, str)> = []
@@ -142,19 +142,19 @@ pub fn web.match_path(pattern: str, path: str) -> Option<web.Params> {
         let rest_name: str = if seg == "*" { "*" } else if seg.len() > 3 && seg.starts_with("{*") && seg.ends_with("}") { seg[2..seg.len() - 1].clone() } else { "" }
         if rest_name.len() > 0 && i + 1 == n {
             let rest: Vec<str> = got.slice(if i < got.len() { i } else { got.len() }, got.len())
-            items.push((rest_name, web.url_decode(std.text.join(rest, "/"), false)))
-            return .Some(web.Params { items })
+            items.push((rest_name, artery.url_decode(std.text.join(rest, "/"), false)))
+            return .Some(artery.Params { items })
         }
         if i >= got.len() { return .None }
         if seg.len() > 2 && seg.starts_with("{") && seg.ends_with("}") {
             if got[i].len() == 0 { return .None }
-            items.push((seg[1..seg.len() - 1].clone(), web.url_decode(got[i].clone(), false)))
+            items.push((seg[1..seg.len() - 1].clone(), artery.url_decode(got[i].clone(), false)))
         } else if seg != got[i] {
             return .None
         }
     }
     if got.len() != n { return .None }
-    .Some(web.Params { items })
+    .Some(artery.Params { items })
 }
 
 priv fn hex_val(c: u8) -> u8 {
@@ -166,7 +166,7 @@ priv fn hex_val(c: u8) -> u8 {
 
 /// `s` percent-decoded (and `+` as space when `plus`); bad escapes stay as written, and
 /// invalid UTF-8 is replaced.
-pub fn web.url_decode(s: str, plus: bool) -> str {
+pub fn artery.url_decode(s: str, plus: bool) -> str {
     if !s.contains("%") && !(plus && s.contains("+")) { return s.clone() }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -187,60 +187,60 @@ pub fn web.url_decode(s: str, plus: bool) -> str {
     out.into_str_lossy()
 }
 
-pub struct web.Response {
+pub struct artery.Response {
     pub status: u16 = 200
-    pub headers: web.Headers = web.Headers.new()
+    pub headers: artery.Headers = artery.Headers.new()
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
     /// A line for the Worker's log (the host writes it with `console.error`), never sent.
     pub log: str = ""
 }
 
 /// A 500 whose `reason` goes to the Worker's log, not to the client.
-pub fn web.Response.server_error(reason: str) -> web.Response {
-    let res: web.Response = web.Response.text(500, "Internal Server Error\n")
+pub fn artery.Response.server_error(reason: str) -> artery.Response {
+    let res: artery.Response = artery.Response.text(500, "Internal Server Error\n")
     res.log = reason.clone()
     res
 }
 
 /// An HTML page.
-pub fn web.Response.html(status: u16, move page: web.SafeHtml) -> web.Response {
-    let h: web.Headers = web.Headers.new()
+pub fn artery.Response.html(status: u16, move page: artery.SafeHtml) -> artery.Response {
+    let h: artery.Headers = artery.Headers.new()
     h.set("content-type", "text/html; charset=utf-8")
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(page.as_str())
-    web.Response { status, headers: h, body: b }
+    artery.Response { status, headers: h, body: b }
 }
 
 /// Plain text.
-pub fn web.Response.text(status: u16, s: str) -> web.Response {
-    let h: web.Headers = web.Headers.new()
+pub fn artery.Response.text(status: u16, s: str) -> artery.Response {
+    let h: artery.Headers = artery.Headers.new()
     h.set("content-type", "text/plain; charset=utf-8")
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(s)
-    web.Response { status, headers: h, body: b }
+    artery.Response { status, headers: h, body: b }
 }
 
 /// JSON text, as written.
-pub fn web.Response.json(status: u16, s: str) -> web.Response {
-    let h: web.Headers = web.Headers.new()
+pub fn artery.Response.json(status: u16, s: str) -> artery.Response {
+    let h: artery.Headers = artery.Headers.new()
     h.set("content-type", "application/json")
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str(s)
-    web.Response { status, headers: h, body: b }
+    artery.Response { status, headers: h, body: b }
 }
 
 /// A 303 to `location`.
-pub fn web.Response.redirect(location: str) -> web.Response {
-    let h: web.Headers = web.Headers.new()
+pub fn artery.Response.redirect(location: str) -> artery.Response {
+    let h: artery.Headers = artery.Headers.new()
     h.set("location", location)
-    web.Response { status: 303, headers: h }
+    artery.Response { status: 303, headers: h }
 }
 
-pub fn web.Response.not_found() -> web.Response {
-    web.Response.text(404, "Not Found\n")
+pub fn artery.Response.not_found() -> artery.Response {
+    artery.Response.text(404, "Not Found\n")
 }
 
 /// The body as text, for tests.
-pub fn web.Response.text_body(r: web.Response) -> str {
+pub fn artery.Response.text_body(r: artery.Response) -> str {
     std.text.from_utf8_lossy(r.body.view_of())
 }

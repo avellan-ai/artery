@@ -1,34 +1,34 @@
-namespace web
+namespace artery
 
 priv fn scan_error(src: str) -> str {
     try {
-        let _ = web.scan_template(src)?
+        let _ = artery.scan_template(src)?
         "ok"
     } catch {
-        web.TplError { at, reason } => "${web.tpl_where(src, at)}: $reason",
+        artery.TplError { at, reason } => "${artery.tpl_where(src, at)}: $reason",
     }
 }
 
 priv fn check_ops(src: str) -> str {
-    let ops: Vec<web.TplOp> = web.scan_template(src) ?? []
+    let ops: Vec<artery.TplOp> = artery.scan_template(src) ?? []
     let out: str = ""
     for op in ops {
         let piece: str = match op {
-            web.TplOp.Static { text } => "S($text)",
-            web.TplOp.Hole { path, ctx, .. } => {
+            artery.TplOp.Static { text } => "S($text)",
+            artery.TplOp.Hole { path, ctx, .. } => {
                 let c: str = match ctx {
-                    web.TplCtx.Text => "text",
-                    web.TplCtx.Attr { name } => "attr:$name",
-                    web.TplCtx.UrlWhole { name } => "url:$name",
-                    web.TplCtx.UrlPart { name } => "urlpart:$name",
+                    artery.TplCtx.Text => "text",
+                    artery.TplCtx.Attr { name } => "attr:$name",
+                    artery.TplCtx.UrlWhole { name } => "url:$name",
+                    artery.TplCtx.UrlPart { name } => "urlpart:$name",
                 }
                 "H(${std.text.join(path, ".")} $c)"
             },
-            web.TplOp.Each { path, binder, .. } => "E(${std.text.join(path, ".")} $binder)",
-            web.TplOp.EndEach => "/E",
-            web.TplOp.If { path, negate, .. } => if negate { "I(!${std.text.join(path, ".")})" } else { "I(${std.text.join(path, ".")})" },
-            web.TplOp.Else => "ELSE",
-            web.TplOp.EndIf => "/I",
+            artery.TplOp.Each { path, binder, .. } => "E(${std.text.join(path, ".")} $binder)",
+            artery.TplOp.EndEach => "/E",
+            artery.TplOp.If { path, negate, .. } => if negate { "I(!${std.text.join(path, ".")})" } else { "I(${std.text.join(path, ".")})" },
+            artery.TplOp.Else => "ELSE",
+            artery.TplOp.EndIf => "/I",
         }
         out.push(piece)
     }

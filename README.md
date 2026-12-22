@@ -6,33 +6,33 @@ program compiles. KV, D1, R2, outgoing fetch and variables are services too, wit
 layers so the whole app is tested natively.
 
 ```blood
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <main><h1>Hello, {name}!</h1></main>
     """)
 pub struct HelloPage { name: str }
 
-@derive(web.Routes)
+@derive(artery.Routes)
 pub service hello.App {
-    @web.get("/hello/{name}")
+    @artery.get("/hello/{name}")
     fn hello(name: str) -> HelloPage
 
-    @web.get("/visits")
-    fn visits() -> str fails { web.BindingError }
+    @artery.get("/visits")
+    fn visits() -> str fails { artery.BindingError }
 }
 
-pub layer hello.App.Live: hello.App needs { web.Kv } {
+pub layer hello.App.Live: hello.App needs { artery.Kv } {
     fn hello(name: str) -> HelloPage { HelloPage { name: name.clone() } }
-    fn visits() -> str fails { web.BindingError } {
-        let n: u64 = (std.num.parse_u64(web.Kv.get("KV", "n")? ?? "0") ?? 0) + 1
-        web.Kv.put("KV", "n", "$n")?
+    fn visits() -> str fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(artery.Kv.get("KV", "n")? ?? "0") ?? 0) + 1
+        artery.Kv.put("KV", "n", "$n")?
         "visit $n\n"
     }
 }
 
 test "visits count up" {
-    provide { web.Testing, hello.App.Live } {
-        assert hello.App.handle(web.Request.of("GET", "/visits")).text_body() == "visit 1\n"
+    provide { artery.Testing, hello.App.Live } {
+        assert hello.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 1\n"
     }
 }
 ```
@@ -51,7 +51,7 @@ npx artery deploy    # build, then cf deploy
 ```
 
 Bindings go in the app's `cloudflare.config.ts` and are read by name from Blood
-(`web.Kv.get("KV", key)`, `web.D1.query("DB", sql, params)`, `web.R2.get("FILES", key)`).
+(`artery.Kv.get("KV", key)`, `artery.D1.query("DB", sql, params)`, `artery.R2.get("FILES", key)`).
 
 ## This repo
 
@@ -61,6 +61,6 @@ blood test                       # the framework's tests and examples/notes
 sh tests/refusals/check.sh       # templates and routes that must not compile
 ```
 
-`web/` is the framework, `web_host/` the Worker side, `js/shim.mjs` the JS host, `bin/` the
+`artery/` is the framework, `artery_host/` the Worker side, `js/shim.mjs` the JS host, `bin/` the
 CLI, `template/` what `artery new` writes, `examples/` a notes app and the Cloudflare bench.
 [DESIGN.md](DESIGN.md) has the details, measurements and open problems.

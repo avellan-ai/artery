@@ -3,55 +3,55 @@
 /// Each KV namespace, R2 bucket or D1 database is a service of its own, declared once with the
 /// Worker binding it stands for and the operations the app uses:
 ///
-///     @derive(web.Kv) @web.binding("NOTES")
+///     @derive(artery.Kv) @artery.binding("NOTES")
 ///     pub service Notes {
-///         fn get(key: str) -> Option<str> fails { web.BindingError };
-///         fn put(key: str, value: str) fails { web.BindingError };
+///         fn get(key: str) -> Option<str> fails { artery.BindingError };
+///         fn put(key: str, value: str) fails { artery.BindingError };
 ///     }
 ///
-///     fn show(id: str) -> str needs { Notes } fails { web.BindingError } { Notes.get(id)? ?? "" }
+///     fn show(id: str) -> str needs { Notes } fails { artery.BindingError } { Notes.get(id)? ?? "" }
 ///
-/// The derive checks each operation against its kind's list (`web.Kv`, `web.R2`, `web.D1`) and
+/// The derive checks each operation against its kind's list (`artery.Kv`, `artery.R2`, `artery.D1`) and
 /// writes two layers: `Notes.Live`, which calls `env.NOTES` on the Worker, and `Notes.Memory`,
 /// for native tests. A need names one namespace: code that `needs { Notes }` can't reach any
 /// other, and a service that declares only `get` is read-only.
 ///
-/// Variables (`web.Vars`) and outgoing fetch (`web.Fetch`) stay single services.
-namespace web
+/// Variables (`artery.Vars`) and outgoing fetch (`artery.Fetch`) stay single services.
+namespace artery
 
 /// A binding the Worker does not have, or a call it refused.
-pub struct web.BindingError {
+pub struct artery.BindingError {
     pub binding: str
     pub reason: str
 }
 
-/// What `@web.binding("NAME")` holds: the Worker binding's name (`env.NAME`).
-pub struct web.BindingAttrs {
+/// What `@artery.binding("NAME")` holds: the Worker binding's name (`env.NAME`).
+pub struct artery.BindingAttrs {
     pub name: str = ""
 }
 
-/// `@web.binding("NAME")` on a `@derive(web.Kv)`, `@derive(web.R2)` or `@derive(web.D1)`
+/// `@artery.binding("NAME")` on a `@derive(artery.Kv)`, `@derive(artery.R2)` or `@derive(artery.D1)`
 /// service: which Worker binding it is. Never derived itself.
-@deriver(web.derive_binding_attr, attrs: web.BindingAttrs)
+@deriver(artery.derive_binding_attr, attrs: artery.BindingAttrs)
 pub trait binding {}
 
 @budget(max_steps: 1000)
-pub fn web.derive_binding_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
-    std.meta.DerivePlan.Refuse { field: "", reason: "`@web.binding(\"NAME\")` names the binding of a `@derive(web.Kv)`, `@derive(web.R2)` or `@derive(web.D1)` service: derive one of those" }
+pub fn artery.derive_binding_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@artery.binding(\"NAME\")` names the binding of a `@derive(artery.Kv)`, `@derive(artery.R2)` or `@derive(artery.D1)` service: derive one of those" }
 }
 
 /// The Worker's text variables and secrets (`env.NAME` when it is a string).
-pub service web.Vars {
+pub service artery.Vars {
     fn get(name: str) -> Option<str>;
 }
 
-/// Lets a test set what `web.Vars.Memory` answers.
-pub service web.VarsControl {
+/// Lets a test set what `artery.Vars.Memory` answers.
+pub service artery.VarsControl {
     fn set(name: str, value: str);
 }
 
-/// In-memory variables for tests, set through `web.VarsControl.set`.
-pub layer web.Vars.Memory: web.Vars, web.VarsControl {
+/// In-memory variables for tests, set through `artery.VarsControl.set`.
+pub layer artery.Vars.Memory: artery.Vars, artery.VarsControl {
     let state: std.sync.Shared<std.sync.Mutex<Map<str, str>>> =
         std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
     fn get(name: str) -> Option<str> {
@@ -65,10 +65,10 @@ pub layer web.Vars.Memory: web.Vars, web.VarsControl {
 }
 
 /// What every binding's `.Memory` layer keeps its data in, plus the variables and fetch fakes:
-/// `provide { web.Testing, Notes.Memory, my.App.Live } { .. }`.
-pub bundle web.Testing = { web.KvMemory.Store, web.R2Memory.Store, web.D1Memory.Fake, web.Vars.Memory, web.Fetch.Fake }
+/// `provide { artery.Testing, Notes.Memory, my.App.Live } { .. }`.
+pub bundle artery.Testing = { artery.KvMemory.Store, artery.R2Memory.Store, artery.D1Memory.Fake, artery.Vars.Memory, artery.Fetch.Fake }
 
-// --- The binding derives (web.Kv, web.R2, web.D1 share this) -------------------------------
+// --- The binding derives (artery.Kv, artery.R2, artery.D1 share this) -------------------------------
 
 /// One kind of binding, for the deriver: its trait's name, the operations a service of the
 /// kind may declare, and the two services its layers forward to (the Worker host's and the
@@ -82,7 +82,7 @@ priv struct BindKind {
 }
 
 /// One operation a binding service may declare, as source text. Every one fails with
-/// `web.BindingError`. Keep these in step with web.KvHost, web.R2Host and web.D1Host (the
+/// `artery.BindingError`. Keep these in step with artery.KvHost, artery.R2Host and artery.D1Host (the
 /// tests declare every operation, so a drift fails to compile).
 priv struct MenuOp {
     name: str
@@ -98,27 +98,27 @@ priv fn kv_menu() -> Vec<MenuOp> {
     [
         mop("get", [("key", "str")], "Option<str>"),
         mop("put", [("key", "str"), ("value", "str")], "()"),
-        mop("put_with", [("key", "str"), ("value", "str"), ("opts", "web.KvPut")], "()"),
+        mop("put_with", [("key", "str"), ("value", "str"), ("opts", "artery.KvPut")], "()"),
         mop("delete", [("key", "str")], "()"),
-        mop("list", [("opts", "web.KvList")], "web.KvPage"),
+        mop("list", [("opts", "artery.KvList")], "artery.KvPage"),
     ]
 }
 
 priv fn r2_menu() -> Vec<MenuOp> {
     [
-        mop("get", [("key", "str")], "Option<web.Object>"),
-        mop("put", [("key", "str"), ("body", "[u8]"), ("content_type", "str")], "web.ObjectInfo"),
-        mop("head", [("key", "str")], "Option<web.ObjectInfo>"),
+        mop("get", [("key", "str")], "Option<artery.Object>"),
+        mop("put", [("key", "str"), ("body", "[u8]"), ("content_type", "str")], "artery.ObjectInfo"),
+        mop("head", [("key", "str")], "Option<artery.ObjectInfo>"),
         mop("delete", [("key", "str")], "()"),
-        mop("list", [("opts", "web.R2List")], "web.R2Page"),
-        mop("serve", [("req", "web.Request"), ("key", "str")], "web.Response"),
+        mop("list", [("opts", "artery.R2List")], "artery.R2Page"),
+        mop("serve", [("req", "artery.Request"), ("key", "str")], "artery.Response"),
     ]
 }
 
 priv fn d1_menu() -> Vec<MenuOp> {
     [
-        mop("query", [("sql", "str"), ("params", "Vec<web.Value>")], "Vec<web.Row>"),
-        mop("run", [("sql", "str"), ("params", "Vec<web.Value>")], "web.D1Run"),
+        mop("query", [("sql", "str"), ("params", "Vec<artery.Value>")], "Vec<artery.Row>"),
+        mop("run", [("sql", "str"), ("params", "Vec<artery.Value>")], "artery.D1Run"),
     ]
 }
 
@@ -126,7 +126,7 @@ priv fn brefuse(reason: str) -> std.meta.Refused {
     std.meta.Refused { field: "", reason: reason.clone() }
 }
 
-/// `ty` as it is written in source: `str`, `Option<str>`, `[u8]`, `Vec<web.Value>`.
+/// `ty` as it is written in source: `str`, `Option<str>`, `[u8]`, `Vec<artery.Value>`.
 priv fn ty_text(s: std.meta.Schema, ty: std.meta.Ty) -> str {
     match std.meta.ty_node(s, ty) {
         std.meta.TyNode.Unit => "()",
@@ -166,7 +166,7 @@ priv fn op_line(m: MenuOp) -> str {
     let ps: Vec<str> = []
     for p in m.params { ps.push("${p.0}: ${p.1}") }
     let arrow: str = if m.ret == "()" { "" } else { " -> ${m.ret}" }
-    "fn ${m.name}(${std.text.join(ps, ", ")})$arrow fails { web.BindingError };"
+    "fn ${m.name}(${std.text.join(ps, ", ")})$arrow fails { artery.BindingError };"
 }
 
 priv fn menu_text(k: BindKind) -> str {
@@ -182,34 +182,34 @@ priv fn same_sig(s: std.meta.Schema, op: std.meta.FnSig, m: MenuOp) -> bool {
         if ty_text(s, op.params[i].ty) != m.params[i].1 { return false }
     }
     if ty_text(s, op.return_type) != m.ret { return false }
-    op.fails.len() == 1 && std.meta.def_info(s, op.fails[0]).path == "web.BindingError"
+    op.fails.len() == 1 && std.meta.def_info(s, op.fails[0]).path == "artery.BindingError"
 }
 
-/// The binding name from `@web.binding("NAME")` among the service's attributes.
+/// The binding name from `@artery.binding("NAME")` among the service's attributes.
 priv fn binding_name(s: std.meta.Schema, target: str, k: BindKind, attrs: Vec<std.meta.Attr>) -> str fails { std.meta.Refused } {
-    let battr: std.meta.Def = std.meta.declared_use(s, "web.binding")?
+    let battr: std.meta.Def = std.meta.declared_use(s, "artery.binding")?
     let found: Option<str> = .None
     for a in attrs {
         if a.by.id != battr.id { continue }
-        if found is .Some(_) { fail brefuse("`$target` has two @web.binding attributes; give it one") }
+        if found is .Some(_) { fail brefuse("`$target` has two @artery.binding attributes; give it one") }
         let name: Option<str> = .None
         for x in a.args {
             match x.value {
                 std.meta.AttrValue.Str { value } => name = .Some(value.clone()),
-                _ => fail brefuse("`$target`'s @web.binding takes the binding's name, like @web.binding(\"NOTES\")"),
+                _ => fail brefuse("`$target`'s @artery.binding takes the binding's name, like @artery.binding(\"NOTES\")"),
             }
         }
         found = .Some(name ?? "")
     }
     let name: str = match found {
         .Some(n) => n,
-        .None => fail brefuse("`@derive(${k.derive})` on `$target` needs the Worker binding it is: write @web.binding(\"NAME\") (as in env.NAME)"),
+        .None => fail brefuse("`@derive(${k.derive})` on `$target` needs the Worker binding it is: write @artery.binding(\"NAME\") (as in env.NAME)"),
     }
-    if name.len() == 0 { fail brefuse("`$target`'s @web.binding name is empty: write the Worker binding's name, like @web.binding(\"NOTES\")") }
+    if name.len() == 0 { fail brefuse("`$target`'s @artery.binding name is empty: write the Worker binding's name, like @artery.binding(\"NOTES\")") }
     for i in 0..name.len() {
         let c: u8 = name.byte(i)
         let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
-        if !ok { fail brefuse("`$target`'s @web.binding name \"$name\" isn't a binding name (letters, digits and _, not starting with a digit)") }
+        if !ok { fail brefuse("`$target`'s @artery.binding name \"$name\" isn't a binding name (letters, digits and _, not starting with a digit)") }
     }
     name
 }
@@ -228,7 +228,7 @@ priv fn build_binding(s: std.meta.Schema, k: BindKind) -> std.meta.DerivePlan fa
     let info = std.meta.def_info(s, s.target)
     let target: str = info.name.clone()
     let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
-        fail brefuse("`${k.derive}` can only be derived for a service, like `pub service Notes { fn get(key: str) -> Option<str> fails { web.BindingError }; }`")
+        fail brefuse("`${k.derive}` can only be derived for a service, like `pub service Notes { fn get(key: str) -> Option<str> fails { artery.BindingError }; }`")
     }
     let name: str = binding_name(s, target, k, attrs)?
     if ops.len() == 0 {
@@ -276,16 +276,16 @@ priv fn derive_kind(s: std.meta.Schema, derive: str, what: str, menu: Vec<MenuOp
 }
 
 @budget(max_steps: 5000000)
-pub fn web.derive_kv(s: std.meta.Schema) -> std.meta.DerivePlan {
-    derive_kind(s, "web.Kv", "KV", kv_menu(), "web.KvHost", "web.KvMemory")
+pub fn artery.derive_kv(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "artery.Kv", "KV", kv_menu(), "artery.KvHost", "artery.KvMemory")
 }
 
 @budget(max_steps: 5000000)
-pub fn web.derive_r2(s: std.meta.Schema) -> std.meta.DerivePlan {
-    derive_kind(s, "web.R2", "R2", r2_menu(), "web.R2Host", "web.R2Memory")
+pub fn artery.derive_r2(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "artery.R2", "R2", r2_menu(), "artery.R2Host", "artery.R2Memory")
 }
 
 @budget(max_steps: 5000000)
-pub fn web.derive_d1(s: std.meta.Schema) -> std.meta.DerivePlan {
-    derive_kind(s, "web.D1", "D1", d1_menu(), "web.D1Host", "web.D1Memory")
+pub fn artery.derive_d1(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_kind(s, "artery.D1", "D1", d1_menu(), "artery.D1Host", "artery.D1Memory")
 }

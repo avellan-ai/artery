@@ -3,31 +3,31 @@
 /// Mirrors pkg/http's `HtmlBuf`/`SafeHtml`, with element builders that nest by trailing closure:
 ///
 ///     h.article(class: "note") { h => h.h1 { h => h.text(n.title) } }
-namespace web
+namespace artery
 
 /// Text that is safe to send as HTML. Built only by `Html.finish` and `SafeHtml.trusted`.
-pub struct web.SafeHtml {
+pub struct artery.SafeHtml {
     priv text: str
 }
 
 /// `v`'s text without copying.
-pub fn web.SafeHtml.as_str(v: web.SafeHtml) -> view str {
+pub fn artery.SafeHtml.as_str(v: artery.SafeHtml) -> view str {
     v.text
 }
 
 /// `v`'s text, moved out.
-pub fn web.SafeHtml.into_str(move v: web.SafeHtml) -> str {
-    let web.SafeHtml { text } = v
+pub fn artery.SafeHtml.into_str(move v: artery.SafeHtml) -> str {
+    let artery.SafeHtml { text } = v
     text
 }
 
 /// The one escape hatch: `s` taken as markup as it stands. Only for markup the program wrote.
-pub fn web.SafeHtml.trusted(move s: str) -> web.SafeHtml {
-    web.SafeHtml { text: s }
+pub fn artery.SafeHtml.trusted(move s: str) -> artery.SafeHtml {
+    artery.SafeHtml { text: s }
 }
 
 /// A document being written.
-pub struct web.Html {
+pub struct artery.Html {
     priv out: std.bytes.Bytes
 }
 
@@ -35,7 +35,7 @@ pub struct web.Html {
 /// this struct; empty values are left out. URL attributes (`href`, `src`, `action`) are checked:
 /// a scheme other than http, https or mailto (a `javascript:` URL) is replaced with
 /// `about:invalid#blocked`.
-pub struct web.Attrs {
+pub struct artery.Attrs {
     pub class: str = ""
     pub id: str = ""
     pub href: str = ""
@@ -55,72 +55,72 @@ pub struct web.Attrs {
 }
 
 /// What an unsafe URL is written as, so the attribute stays but goes nowhere.
-pub const web.BLOCKED_URL: str = "about:invalid#blocked"
+pub const artery.BLOCKED_URL: str = "about:invalid#blocked"
 
-pub fn web.Html.new() -> web.Html {
-    web.Html { out: std.bytes.Bytes.new() }
+pub fn artery.Html.new() -> artery.Html {
+    artery.Html { out: std.bytes.Bytes.new() }
 }
 
-pub fn web.Html.with_capacity(cap: u64) -> web.Html {
-    web.Html { out: std.bytes.Bytes.with_capacity(cap) }
+pub fn artery.Html.with_capacity(cap: u64) -> artery.Html {
+    artery.Html { out: std.bytes.Bytes.with_capacity(cap) }
 }
 
 /// The document so far, as one `SafeHtml`.
-pub fn web.Html.finish(move h: web.Html) -> web.SafeHtml {
-    let web.Html { out } = h
-    web.SafeHtml { text: out.into_str_lossy() }
+pub fn artery.Html.finish(move h: artery.Html) -> artery.SafeHtml {
+    let artery.Html { out } = h
+    artery.SafeHtml { text: out.into_str_lossy() }
 }
 
 /// The bytes written so far (for a response body).
-pub fn web.Html.len(h: web.Html) -> u64 {
+pub fn artery.Html.len(h: artery.Html) -> u64 {
     h.out.len()
 }
 
 /// Appends `s` as text, escaping `& < > " '`.
-pub fn web.Html.text(mut h: web.Html, s: str) {
+pub fn artery.Html.text(mut h: artery.Html, s: str) {
     escape_into(mut h.out, s)
 }
 
 /// Appends `n` in decimal.
-pub fn web.Html.u64(mut h: web.Html, n: u64) {
+pub fn artery.Html.u64(mut h: artery.Html, n: u64) {
     h.out.push_u64(n)
 }
 
 /// Appends `n` in decimal with its sign.
-pub fn web.Html.i64(mut h: web.Html, n: i64) {
+pub fn artery.Html.i64(mut h: artery.Html, n: i64) {
     h.out.push_i64(n)
 }
 
 /// Appends already-safe markup, unchanged.
-pub fn web.Html.safe(mut h: web.Html, s: web.SafeHtml) {
+pub fn artery.Html.safe(mut h: artery.Html, s: artery.SafeHtml) {
     h.out.push_str(s.text)
 }
 
 /// Appends template markup that was checked when the program was compiled. Called by code
-/// `@derive(web.Template)` writes; a string literal from the template, never a runtime value.
-pub fn web.Html.static_markup(mut h: web.Html, s: str) {
+/// `@derive(artery.Template)` writes; a string literal from the template, never a runtime value.
+pub fn artery.Html.static_markup(mut h: artery.Html, s: str) {
     h.out.push_str(s)
 }
 
 /// Appends `s` as an attribute value inside quotes the template wrote: escaped like text.
-pub fn web.Html.attr_text(mut h: web.Html, s: str) {
+pub fn artery.Html.attr_text(mut h: artery.Html, s: str) {
     escape_into(mut h.out, s)
 }
 
 /// Appends `s` as a whole URL attribute value: escaped, or `about:invalid#blocked` when its
 /// scheme is not http, https or mailto.
-pub fn web.Html.attr_url(mut h: web.Html, s: str) {
-    if web.safe_url(s) { escape_into(mut h.out, s) } else { h.out.push_str(web.BLOCKED_URL) }
+pub fn artery.Html.attr_url(mut h: artery.Html, s: str) {
+    if artery.safe_url(s) { escape_into(mut h.out, s) } else { h.out.push_str(artery.BLOCKED_URL) }
 }
 
 /// Appends `s` as part of a URL whose scheme the template already fixed (`/notes/{id}`):
 /// percent-encoded, every byte but `A-Z a-z 0-9 - . _ ~`.
-pub fn web.Html.url_part(mut h: web.Html, s: str) {
+pub fn artery.Html.url_part(mut h: artery.Html, s: str) {
     percent_into(mut h.out, s)
 }
 
 /// Appends `<tag attrs>`, the body, then `</tag>`.
-pub fn web.Html.el(mut h: web.Html, tag: str, a: web.Attrs, body: (mut web.Html) -> ()) {
+pub fn artery.Html.el(mut h: artery.Html, tag: str, a: artery.Attrs, body: (mut artery.Html) -> ()) {
     open_tag(mut h, tag, a)
     body(mut h)
     h.out.push_str("</")
@@ -129,12 +129,12 @@ pub fn web.Html.el(mut h: web.Html, tag: str, a: web.Attrs, body: (mut web.Html)
 }
 
 /// Appends a void element `<tag attrs>` (`br`, `img`, `input`, `meta`, `link`).
-pub fn web.Html.void(mut h: web.Html, tag: str, a: web.Attrs) {
+pub fn artery.Html.void(mut h: artery.Html, tag: str, a: artery.Attrs) {
     open_tag(mut h, tag, a)
 }
 
 /// Appends `<tag attrs>text</tag>`, the text escaped.
-pub fn web.Html.elem_text(mut h: web.Html, tag: str, a: web.Attrs, s: str) {
+pub fn artery.Html.elem_text(mut h: artery.Html, tag: str, a: artery.Attrs, s: str) {
     open_tag(mut h, tag, a)
     escape_into(mut h.out, s)
     h.out.push_str("</")
@@ -143,36 +143,36 @@ pub fn web.Html.elem_text(mut h: web.Html, tag: str, a: web.Attrs, s: str) {
 }
 
 /// `<!doctype html>`.
-pub fn web.Html.doctype(mut h: web.Html) {
+pub fn artery.Html.doctype(mut h: artery.Html) {
     h.out.push_str("<!doctype html>")
 }
 
-pub fn web.Html.html(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("html", a) { h => body(mut h) } }
-pub fn web.Html.head(mut h: web.Html, body: (mut web.Html) -> ()) { h.el("head", web.Attrs {}) { h => body(mut h) } }
-pub fn web.Html.body(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("body", a) { h => body(mut h) } }
-pub fn web.Html.title(mut h: web.Html, s: str) { h.elem_text("title", web.Attrs {}, s) }
-pub fn web.Html.div(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("div", a) { h => body(mut h) } }
-pub fn web.Html.section(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("section", a) { h => body(mut h) } }
-pub fn web.Html.article(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("article", a) { h => body(mut h) } }
-pub fn web.Html.main(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("main", a) { h => body(mut h) } }
-pub fn web.Html.nav(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("nav", a) { h => body(mut h) } }
-pub fn web.Html.ul(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("ul", a) { h => body(mut h) } }
-pub fn web.Html.li(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("li", a) { h => body(mut h) } }
-pub fn web.Html.p(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("p", a) { h => body(mut h) } }
-pub fn web.Html.span(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("span", a) { h => body(mut h) } }
-pub fn web.Html.a(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("a", a) { h => body(mut h) } }
-pub fn web.Html.h1(mut h: web.Html, body: (mut web.Html) -> ()) { h.el("h1", web.Attrs {}) { h => body(mut h) } }
-pub fn web.Html.h2(mut h: web.Html, body: (mut web.Html) -> ()) { h.el("h2", web.Attrs {}) { h => body(mut h) } }
-pub fn web.Html.em(mut h: web.Html, body: (mut web.Html) -> ()) { h.el("em", web.Attrs {}) { h => body(mut h) } }
-pub fn web.Html.strong(mut h: web.Html, body: (mut web.Html) -> ()) { h.el("strong", web.Attrs {}) { h => body(mut h) } }
-pub fn web.Html.form(mut h: web.Html, a: web.Attrs, body: (mut web.Html) -> ()) { h.el("form", a) { h => body(mut h) } }
-pub fn web.Html.input(mut h: web.Html, a: web.Attrs) { h.void("input", a) }
-pub fn web.Html.br(mut h: web.Html) { h.void("br", web.Attrs {}) }
-pub fn web.Html.meta(mut h: web.Html, a: web.Attrs) { h.void("meta", a) }
-pub fn web.Html.link(mut h: web.Html, a: web.Attrs) { h.void("link", a) }
-pub fn web.Html.img(mut h: web.Html, a: web.Attrs) { h.void("img", a) }
+pub fn artery.Html.html(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("html", a) { h => body(mut h) } }
+pub fn artery.Html.head(mut h: artery.Html, body: (mut artery.Html) -> ()) { h.el("head", artery.Attrs {}) { h => body(mut h) } }
+pub fn artery.Html.body(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("body", a) { h => body(mut h) } }
+pub fn artery.Html.title(mut h: artery.Html, s: str) { h.elem_text("title", artery.Attrs {}, s) }
+pub fn artery.Html.div(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("div", a) { h => body(mut h) } }
+pub fn artery.Html.section(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("section", a) { h => body(mut h) } }
+pub fn artery.Html.article(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("article", a) { h => body(mut h) } }
+pub fn artery.Html.main(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("main", a) { h => body(mut h) } }
+pub fn artery.Html.nav(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("nav", a) { h => body(mut h) } }
+pub fn artery.Html.ul(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("ul", a) { h => body(mut h) } }
+pub fn artery.Html.li(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("li", a) { h => body(mut h) } }
+pub fn artery.Html.p(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("p", a) { h => body(mut h) } }
+pub fn artery.Html.span(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("span", a) { h => body(mut h) } }
+pub fn artery.Html.a(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("a", a) { h => body(mut h) } }
+pub fn artery.Html.h1(mut h: artery.Html, body: (mut artery.Html) -> ()) { h.el("h1", artery.Attrs {}) { h => body(mut h) } }
+pub fn artery.Html.h2(mut h: artery.Html, body: (mut artery.Html) -> ()) { h.el("h2", artery.Attrs {}) { h => body(mut h) } }
+pub fn artery.Html.em(mut h: artery.Html, body: (mut artery.Html) -> ()) { h.el("em", artery.Attrs {}) { h => body(mut h) } }
+pub fn artery.Html.strong(mut h: artery.Html, body: (mut artery.Html) -> ()) { h.el("strong", artery.Attrs {}) { h => body(mut h) } }
+pub fn artery.Html.form(mut h: artery.Html, a: artery.Attrs, body: (mut artery.Html) -> ()) { h.el("form", a) { h => body(mut h) } }
+pub fn artery.Html.input(mut h: artery.Html, a: artery.Attrs) { h.void("input", a) }
+pub fn artery.Html.br(mut h: artery.Html) { h.void("br", artery.Attrs {}) }
+pub fn artery.Html.meta(mut h: artery.Html, a: artery.Attrs) { h.void("meta", a) }
+pub fn artery.Html.link(mut h: artery.Html, a: artery.Attrs) { h.void("link", a) }
+pub fn artery.Html.img(mut h: artery.Html, a: artery.Attrs) { h.void("img", a) }
 
-priv fn open_tag(mut h: web.Html, tag: str, a: web.Attrs) {
+priv fn open_tag(mut h: artery.Html, tag: str, a: artery.Attrs) {
     h.out.push_byte('<')
     h.out.push_str(tag)
     put_attr(mut h, "class", a.class, false)
@@ -194,7 +194,7 @@ priv fn open_tag(mut h: web.Html, tag: str, a: web.Attrs) {
     h.out.push_byte('>')
 }
 
-priv fn put_attr(mut h: web.Html, name: str, value: str, url: bool) {
+priv fn put_attr(mut h: artery.Html, name: str, value: str, url: bool) {
     if value.len() == 0 { return }
     h.out.push_byte(' ')
     h.out.push_str(name)
@@ -206,7 +206,7 @@ priv fn put_attr(mut h: web.Html, name: str, value: str, url: bool) {
 /// Whether `s` is a URL safe to put in `href`/`src`: relative (no `:` before the first `/`, `?`
 /// or `#`), or an http, https or mailto URL. Leading spaces and control bytes are skipped first,
 /// as a browser does.
-pub fn web.safe_url(s: str) -> bool {
+pub fn artery.safe_url(s: str) -> bool {
     let start: u64 = 0
     while start < s.len() && s.byte(start) <= ' ' { start += 1 }
     for i in start..s.len() {
@@ -258,7 +258,7 @@ priv fn percent_into(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// `s` percent-encoded: every byte but `A-Z a-z 0-9 - . _ ~` as `%XX`.
-pub fn web.url_encode(s: str) -> str {
+pub fn artery.url_encode(s: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     percent_into(mut out, s)
     out.into_str_lossy()

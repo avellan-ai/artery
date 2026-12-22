@@ -1,7 +1,7 @@
-/// expect: `Photos`'s @web.binding name "my-photos" isn't a binding name
-namespace web.refusals
+/// expect: `Photos`'s @artery.binding name "my-photos" isn't a binding name
+namespace artery.refusals
 
-@derive(web.R2) @web.binding("my-photos")
-pub service web.refusals.Photos {
-    fn head(key: str) -> Option<web.ObjectInfo> fails { web.BindingError };
+@derive(artery.R2) @artery.binding("my-photos")
+pub service artery.refusals.Photos {
+    fn head(key: str) -> Option<artery.ObjectInfo> fails { artery.BindingError };
 }

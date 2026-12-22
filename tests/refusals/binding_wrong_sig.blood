@@ -1,7 +1,7 @@
-/// expect: `Photos.get` should be declared `fn get(key: str) -> Option<web.Object> fails { web.BindingError };`
-namespace web.refusals
+/// expect: `Photos.get` should be declared `fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };`
+namespace artery.refusals
 
-@derive(web.R2) @web.binding("PHOTOS")
-pub service web.refusals.Photos {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
+@derive(artery.R2) @artery.binding("PHOTOS")
+pub service artery.refusals.Photos {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
 }

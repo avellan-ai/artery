@@ -1,9 +1,9 @@
-namespace web
+namespace artery
 
 test "d1 wire: values and rows round trip" {
-    let vs: Vec<web.Value> = [web.Value.Null, web.Value.Int { value: -3 }, web.Value.Real { value: 2.5 }, web.Value.Text { value: "hé" }, web.Value.Blob { value: b"\x00\x01" }]
-    let enc = web.encode_values(vs)
-    assert web.decode_values(enc.view_of())? == vs
+    let vs: Vec<artery.Value> = [artery.Value.Null, artery.Value.Int { value: -3 }, artery.Value.Real { value: 2.5 }, artery.Value.Text { value: "hé" }, artery.Value.Blob { value: b"\x00\x01" }]
+    let enc = artery.encode_values(vs)
+    assert artery.decode_values(enc.view_of())? == vs
     // two columns, one row: (7, "a")
     let rows: std.bytes.Bytes = std.bytes.Bytes.new()
     rows.push_u32_le(2)
@@ -12,18 +12,18 @@ test "d1 wire: values and rows round trip" {
     rows.push_u32_le(1)
     rows.push_byte(1); rows.push_u64_le(7)
     rows.push_byte(3); rows.push_u32_le(1); rows.push_str("a")
-    let got = web.decode_rows(rows.view_of())?
+    let got = artery.decode_rows(rows.view_of())?
     assert got.len() == 1 && got[0].int("id") == 7 && got[0].text("t") == "a"
 }
 
 test "fetch fake: replies by url, records requests" {
-    provide { web.Fetch.Fake } {
-        web.FetchControl.reply("https://api.test/x", web.Response.json(200, "{\"ok\":true}"))
-        let res = web.fetch_url("https://api.test/x")?
+    provide { artery.Fetch.Fake } {
+        artery.FetchControl.reply("https://api.test/x", artery.Response.json(200, "{\"ok\":true}"))
+        let res = artery.fetch_url("https://api.test/x")?
         assert res.status == 200 && res.text_body() == "{\"ok\":true}"
-        let missing: bool = try { let _ = web.fetch_url("https://api.test/y")?; false } catch { web.BindingError { .. } => true }
+        let missing: bool = try { let _ = artery.fetch_url("https://api.test/y")?; false } catch { artery.BindingError { .. } => true }
         assert missing
-        assert web.FetchControl.sent().len() == 2
+        assert artery.FetchControl.sent().len() == 2
     }
 }
 
@@ -33,6 +33,6 @@ test "fetch wire: response decodes" {
     let hs: str = "content-type: text/plain\nx-a: 1\n"
     b.push_u32_le(hs.len().to_u32()); b.push_str(hs)
     b.push_u32_le(2); b.push_str("ok")
-    let r = web.decode_response(b.view_of())?
+    let r = artery.decode_response(b.view_of())?
     assert r.status == 201 && r.headers.get("X-A") == .Some("1") && r.text_body() == "ok"
 }

@@ -1,55 +1,55 @@
 /// Compile-time HTML templates:
 ///
-///     @derive(web.Template)
-///     @web.html("""
+///     @derive(artery.Template)
+///     @artery.html("""
 ///         <article class="note"><h1>{title}</h1>{#each tags as t}<span class="tag">{t}</span>{/each}</article>
 ///         """)
 ///     pub struct NotePage { title: str, tags: Vec<str> }
 ///
-/// The deriver scans the template when the program is compiled (`web.scan_template`), checks that
+/// The deriver scans the template when the program is compiled (`artery.scan_template`), checks that
 /// every hole names a real field of a type it can write, picks the escaping from where the hole
-/// sits, and writes a `render` that appends to a `web.Html`. A wrong template is a compile error.
-namespace web
+/// sits, and writes a `render` that appends to a `artery.Html`. A wrong template is a compile error.
+namespace artery
 
-/// What `@web.html(...)` holds: the template.
-pub struct web.HtmlAttrs {
+/// What `@artery.html(...)` holds: the template.
+pub struct artery.HtmlAttrs {
     pub src: str = ""
 }
 
-/// The attribute `@web.html("...")`: it carries a `@derive(web.Template)` struct's template.
+/// The attribute `@artery.html("...")`: it carries a `@derive(artery.Template)` struct's template.
 /// Never derived itself.
-@deriver(web.derive_html_attr, attrs: web.HtmlAttrs)
+@deriver(artery.derive_html_attr, attrs: artery.HtmlAttrs)
 pub trait html {}
 
 /// A value that writes itself as HTML.
 @deriver(
-    web.derive_template,
-    attr_owner: web.html,
+    artery.derive_template,
+    attr_owner: artery.html,
     uses: [
-        web.Html.static_markup,
-        web.Html.text,
-        web.Html.attr_text,
-        web.Html.attr_url,
-        web.Html.url_part,
-        web.Html.u64,
-        web.Html.i64,
-        web.Html.safe,
+        artery.Html.static_markup,
+        artery.Html.text,
+        artery.Html.attr_text,
+        artery.Html.attr_url,
+        artery.Html.url_part,
+        artery.Html.u64,
+        artery.Html.i64,
+        artery.Html.safe,
     ],
 )
 pub trait Template {
-    fn render(v: Self, mut h: web.Html)
+    fn render(v: Self, mut h: artery.Html)
 }
 
 /// `v` rendered on its own, as a document.
-pub fn web.render<T: web.Template>(v: T) -> web.SafeHtml {
-    let h: web.Html = web.Html.new()
-    web.Template.render(v, mut h)
+pub fn artery.render<T: artery.Template>(v: T) -> artery.SafeHtml {
+    let h: artery.Html = artery.Html.new()
+    artery.Template.render(v, mut h)
     h.finish()
 }
 
 @budget(max_steps: 1000)
-pub fn web.derive_html_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
-    std.meta.DerivePlan.Refuse { field: "", reason: "`@web.html(...)` is the template of `@derive(web.Template)`: derive `web.Template`, not `web.html`" }
+pub fn artery.derive_html_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@artery.html(...)` is the template of `@derive(artery.Template)`: derive `artery.Template`, not `artery.html`" }
 }
 
 @derive(Copy)
@@ -86,7 +86,7 @@ priv struct Frame {
 }
 
 priv fn refuse(src: str, at: u64, reason: str) -> std.meta.Refused {
-    std.meta.Refused { field: "", reason: "@web.html template, ${web.tpl_where(src, at)}: $reason" }
+    std.meta.Refused { field: "", reason: "@artery.html template, ${artery.tpl_where(src, at)}: $reason" }
 }
 
 priv fn local_name(binder: str) -> str {
@@ -192,7 +192,7 @@ priv fn write_value(
     h: std.meta.Expr,
     x: std.meta.Expr,
     ty: std.meta.Ty,
-    ctx: web.TplCtx,
+    ctx: artery.TplCtx,
     label: str,
     src: str,
     at: u64,
@@ -201,10 +201,10 @@ priv fn write_value(
     match std.meta.ty_node(s, t) {
         std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => {
             let f: std.meta.Def = match ctx {
-                web.TplCtx.Text => fns.text,
-                web.TplCtx.Attr { .. } => fns.attr_text,
-                web.TplCtx.UrlWhole { .. } => fns.attr_url,
-                web.TplCtx.UrlPart { .. } => fns.url_part,
+                artery.TplCtx.Text => fns.text,
+                artery.TplCtx.Attr { .. } => fns.attr_text,
+                artery.TplCtx.UrlWhole { .. } => fns.attr_url,
+                artery.TplCtx.UrlPart { .. } => fns.url_part,
             }
             quote { $f(mut $h, $x) }
         },
@@ -220,16 +220,16 @@ priv fn write_value(
         std.meta.TyNode.Bool => fail refuse(src, at, "`{$label}` is a bool; test it with {#if $label} instead of writing it"),
         std.meta.TyNode.Named { def, .. } => {
             let info = std.meta.def_info(s, def)
-            let in_text: bool = ctx is web.TplCtx.Text
-            if info.path == "web.SafeHtml" {
-                if !in_text { fail refuse(src, at, "`{$label}` is web.SafeHtml, which only goes in element text, not an attribute") }
+            let in_text: bool = ctx is artery.TplCtx.Text
+            if info.path == "artery.SafeHtml" {
+                if !in_text { fail refuse(src, at, "`{$label}` is artery.SafeHtml, which only goes in element text, not an attribute") }
                 let f: std.meta.Def = fns.safe
                 quote { $f(mut $h, $x) }
             } else if std.meta.has_impl(s, t) {
                 if !in_text { fail refuse(src, at, "`{$label}` is a template (${info.path}), which only goes in element text, not an attribute") }
                 std.meta.trait_call(mut b, s.trait_def, "render", [std.meta.read_arg(x), std.meta.inout_arg(h)])
             } else {
-                fail refuse(src, at, "`{$label}` is ${type_name(s, t)}, which a template cannot write: give it a str or number field, or derive web.Template on it")
+                fail refuse(src, at, "`{$label}` is ${type_name(s, t)}, which a template cannot write: give it a str or number field, or derive artery.Template on it")
             }
         },
         _ => fail refuse(src, at, "`{$label}` is ${type_name(s, t)}, which a template cannot write"),
@@ -255,28 +255,28 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
     let info = std.meta.def_info(s, s.target)
     let fields: Vec<std.meta.Field> = match info.shape {
         std.meta.DefShape.Struct { linear: false, fields } => fields,
-        _ => fail std.meta.Refused { field: "", reason: "`web.Template` can only be derived for a non-linear struct" },
+        _ => fail std.meta.Refused { field: "", reason: "`artery.Template` can only be derived for a non-linear struct" },
     }
     let target: str = info.name.clone()
     let hdr: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
     let src: str = std.meta.attr_str(hdr, "src", "")?
     if src.len() == 0 {
-        fail std.meta.Refused { field: "", reason: "`@derive(web.Template)` needs its template: write `@web.html(\"...\")` on $target" }
+        fail std.meta.Refused { field: "", reason: "`@derive(artery.Template)` needs its template: write `@artery.html(\"...\")` on $target" }
     }
-    let ops: Vec<web.TplOp> = try {
-        web.scan_template(src)?
+    let ops: Vec<artery.TplOp> = try {
+        artery.scan_template(src)?
     } catch {
-        web.TplError { at, reason } => fail refuse(src, at, reason),
+        artery.TplError { at, reason } => fail refuse(src, at, reason),
     }
     let fns: Fns = Fns {
-        static_markup: std.meta.declared_use(s, "web.Html.static_markup")?,
-        text: std.meta.declared_use(s, "web.Html.text")?,
-        attr_text: std.meta.declared_use(s, "web.Html.attr_text")?,
-        attr_url: std.meta.declared_use(s, "web.Html.attr_url")?,
-        url_part: std.meta.declared_use(s, "web.Html.url_part")?,
-        u64: std.meta.declared_use(s, "web.Html.u64")?,
-        i64: std.meta.declared_use(s, "web.Html.i64")?,
-        safe: std.meta.declared_use(s, "web.Html.safe")?,
+        static_markup: std.meta.declared_use(s, "artery.Html.static_markup")?,
+        text: std.meta.declared_use(s, "artery.Html.text")?,
+        attr_text: std.meta.declared_use(s, "artery.Html.attr_text")?,
+        attr_url: std.meta.declared_use(s, "artery.Html.attr_url")?,
+        url_part: std.meta.declared_use(s, "artery.Html.url_part")?,
+        u64: std.meta.declared_use(s, "artery.Html.u64")?,
+        i64: std.meta.declared_use(s, "artery.Html.i64")?,
+        safe: std.meta.declared_use(s, "artery.Html.safe")?,
     }
     let b = std.meta.builder(s)
     let v: std.meta.Expr = std.meta.param(mut b, 0u32)
@@ -286,19 +286,19 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
     let bound: Vec<Bound> = []
     for op in move ops {
         match op {
-            web.TplOp.Static { text } => {
+            artery.TplOp.Static { text } => {
                 let sm: std.meta.Def = fns.static_markup
                 let lit: std.meta.Expr = std.meta.str_lit(mut b, text)
                 let e: std.meta.Expr = quote { $sm(mut $h, $lit) }
                 push_stmt(mut frames, e)
             },
-            web.TplOp.Hole { path, ctx, at } => {
+            artery.TplOp.Hole { path, ctx, at } => {
                 let (x, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
                 let label: str = std.text.join(path, ".")
                 let e: std.meta.Expr = write_value(mut b, s, fns, h, x, ty, ctx, label, src, at)?
                 push_stmt(mut frames, e)
             },
-            web.TplOp.Each { path, binder, at } => {
+            artery.TplOp.Each { path, binder, at } => {
                 let (seq, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
                 let t: std.meta.Ty = unview(s, ty)
                 let elem: std.meta.Ty = match std.meta.instance_item(s, t, "std.Vec") {
@@ -312,7 +312,7 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
                 frames.push(Frame { seq, elem, binder: binder.clone(), ..f })
                 bound.push(Bound { name: binder.clone(), ty: elem })
             },
-            web.TplOp.EndEach => {
+            artery.TplOp.EndEach => {
                 let f: Frame = frames.pop() ?? new_frame(FrameKind.Root, unit)
                 bound.truncate(bound.len() - 1)
                 let body: std.meta.Expr = block_of(mut b, f.stmts)
@@ -327,7 +327,7 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
                 let e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.For { each })
                 push_stmt(mut frames, e)
             },
-            web.TplOp.If { path, negate, at } => {
+            artery.TplOp.If { path, negate, at } => {
                 let (x, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
                 if !(std.meta.ty_node(s, unview(s, ty)) is std.meta.TyNode.Bool) {
                     fail refuse(src, at, "`{#if ${std.text.join(path, ".")}}` needs a bool, not ${type_name(s, ty)}")
@@ -338,12 +338,12 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
                 let f: Frame = new_frame(FrameKind.If, unit)
                 frames.push(Frame { cond, ..f })
             },
-            web.TplOp.Else => {
+            artery.TplOp.Else => {
                 let n: u64 = frames.len()
                 let top: Frame = std.mem.replace(mut frames[n - 1], new_frame(FrameKind.Root, unit))
                 let _ = std.mem.replace(mut frames[n - 1], Frame { in_else: true, ..top })
             },
-            web.TplOp.EndIf => {
+            artery.TplOp.EndIf => {
                 let f: Frame = frames.pop() ?? new_frame(FrameKind.Root, unit)
                 let then_e: std.meta.Expr = block_of(mut b, f.stmts)
                 let else_e: std.meta.Expr = block_of(mut b, f.else_stmts)
@@ -358,7 +358,7 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
 }
 
 @budget(max_steps: 5000000)
-pub fn web.derive_template(s: std.meta.Schema) -> std.meta.DerivePlan {
+pub fn artery.derive_template(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         build(s)?
     } catch {

@@ -1,7 +1,7 @@
-/// expect: `@derive(web.Template)` needs its template: write `@web.html("...")` on NoTemplate
-namespace web.refusals
+/// expect: `@derive(artery.Template)` needs its template: write `@artery.html("...")` on NoTemplate
+namespace artery.refusals
 
-@derive(web.Template)
+@derive(artery.Template)
 pub struct NoTemplate {
     title: str
 }

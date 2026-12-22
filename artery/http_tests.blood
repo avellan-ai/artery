@@ -1,32 +1,32 @@
-namespace web
+namespace artery
 
 test "request path, query and headers" {
-    let r = web.Request { method: "GET", url: "https://x.example/hello/A%20B?q=fish+%26+chips&n=1#top" }
+    let r = artery.Request { method: "GET", url: "https://x.example/hello/A%20B?q=fish+%26+chips&n=1#top" }
     r.headers.add("Content-Type", "text/plain")
     assert r.path() == "/hello/A%20B"
     assert r.query_string() == "q=fish+%26+chips&n=1"
     assert (r.query("q") ?? "") == "fish & chips" && (r.query("n") ?? "") == "1" && r.query("z") is .None
     assert (r.header("content-type") ?? "") == "text/plain"
-    assert web.Request.of("GET", "/").path() == "/"
+    assert artery.Request.of("GET", "/").path() == "/"
 }
 
 test "routes match literal, {name} and * segments" {
-    let r = web.Request.of("GET", "/hello/Ann%20Lee")
+    let r = artery.Request.of("GET", "/hello/Ann%20Lee")
     let .Some(p) = r.route("GET", "/hello/{name}") else { assert false; return }
     assert p.get("name") == "Ann Lee"
     assert r.route("POST", "/hello/{name}") is .None
     assert r.route("GET", "/hello") is .None
     assert r.route("GET", "/hello/{name}/x") is .None
-    assert web.Request.of("HEAD", "/").route("GET", "/") is .Some(_)
-    let .Some(s) = web.match_path("/static/*", "/static/css/a.css") else { assert false; return }
+    assert artery.Request.of("HEAD", "/").route("GET", "/") is .Some(_)
+    let .Some(s) = artery.match_path("/static/*", "/static/css/a.css") else { assert false; return }
     assert s.get("*") == "css/a.css"
 }
 
 test "responses carry status, headers and body" {
-    let r = web.Response.text(201, "made")
+    let r = artery.Response.text(201, "made")
     assert r.status == 201 && (r.headers.get("Content-Type") ?? "") == "text/plain; charset=utf-8" && r.text_body() == "made"
     r.headers.set("X-A", "1\r\nSet-Cookie: x")
     assert r.headers.get("x-a") is .None
-    let red = web.Response.redirect("/")
+    let red = artery.Response.redirect("/")
     assert red.status == 303 && (red.headers.get("location") ?? "") == "/"
 }

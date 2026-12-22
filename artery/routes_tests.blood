@@ -1,0 +1,116 @@
+namespace artery
+
+@derive(artery.Template)
+@artery.html(r#"<p>item {id}</p>"#)
+pub struct RtItem {
+    id: u64
+}
+
+pub struct RtGone {
+    pub what: str
+}
+
+impl artery.Fail for RtGone {
+    fn response(e: Self) -> artery.Response {
+        artery.Response.text(410, "gone: ${e.what}\n")
+    }
+}
+
+@derive(artery.Routes)
+pub service artery.RtApp {
+    @artery.get("/")
+    fn home() -> artery.Response
+
+    @artery.get("/hello/{name}")
+    fn hello(name: str) -> str
+
+    @artery.get("/items/{id}")
+    fn item(id: u64) -> artery.RtItem fails { artery.RtGone }
+
+    @artery.post("/items")
+    fn add(req: artery.Request) -> artery.Response fails { artery.BindingError }
+
+    @artery.delete(path: "/items/{id}")
+    fn remove(id: u64, req: artery.Request) -> artery.Response
+
+    @artery.get("/temp/{t}")
+    fn temp(t: i64) -> str
+
+    @artery.get("/files/{*rest}")
+    fn file(rest: str) -> str
+}
+
+@derive(artery.Kv) @artery.binding("ITEMS")
+pub service artery.RtItems {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
+pub layer artery.RtApp.Test: artery.RtApp needs { artery.RtItems } {
+    fn home() -> artery.Response { artery.Response.text(200, "home\n") }
+    fn hello(name: str) -> str { "hello $name" }
+    fn item(id: u64) -> artery.RtItem fails { artery.RtGone } {
+        if id == 7 { fail artery.RtGone { what: "seven" } }
+        artery.RtItem { id }
+    }
+    fn add(req: artery.Request) -> artery.Response fails { artery.BindingError } {
+        artery.RtItems.put("last", req.form("name") ?? "")?
+        artery.Response.redirect("/")
+    }
+    fn remove(id: u64, req: artery.Request) -> artery.Response {
+        artery.Response.text(200, "removed $id by ${req.method}")
+    }
+    fn temp(t: i64) -> str { "t=$t" }
+    fn file(rest: str) -> str { "file $rest" }
+}
+
+priv fn rt(method: str, path: str) -> artery.Response needs { artery.RtApp } {
+    artery.RtApp.handle(artery.Request.of(method, path))
+}
+
+test "routes: dispatch, typed params, results" {
+    provide { artery.Testing, artery.RtItems.Memory, artery.RtApp.Test } {
+        assert rt("GET", "/").text_body() == "home\n"
+        let h = rt("GET", "/hello/Ann%20B")
+        assert h.status == 200 && h.text_body() == "hello Ann B"
+        assert h.headers.get("content-type") == .Some("text/plain; charset=utf-8")
+        let it = rt("GET", "/items/42")
+        assert it.status == 200 && it.text_body() == "<p>item 42</p>"
+        assert rt("GET", "/temp/-5").text_body() == "t=-5"
+        assert rt("GET", "/files/a/b%2Fc.txt").text_body() == "file a/b/c.txt"
+        assert rt("DELETE", "/items/3").text_body() == "removed 3 by DELETE"
+    }
+}
+
+test "routes: failures answer with artery.Fail" {
+    provide { artery.Testing, artery.RtItems.Memory, artery.RtApp.Test } {
+        let g = rt("GET", "/items/7")
+        assert g.status == 410 && g.text_body() == "gone: seven\n"
+        let req = artery.Request { method: "POST", url: "http://localhost/items", body: b"name=x" }
+        let a = artery.RtApp.handle(req)
+        assert a.status == 303
+        assert artery.RtItems.get("last")? == .Some("x")
+    }
+}
+
+test "routes: 404, 405 and HEAD" {
+    provide { artery.Testing, artery.RtItems.Memory, artery.RtApp.Test } {
+        assert rt("GET", "/nope").status == 404
+        assert rt("GET", "/items/abc").status == 404
+        let m = rt("PUT", "/items/3")
+        assert m.status == 405
+        assert m.headers.get("allow") == .Some("GET, HEAD, DELETE")
+        let p = rt("GET", "/items")
+        assert p.status == 405 && p.headers.get("allow") == .Some("POST")
+        assert rt("HEAD", "/hello/x").status == 200
+    }
+}
+
+test "routes: path patterns" {
+    assert artery.route_captures("/a/{x}/b/{y}")? == ["x", "y"]
+    assert artery.route_captures("/files/{*rest}")? == ["rest"]
+    for bad in ["nope", "/a/{x}/{x}", "/a/{*r}/b", "/a/x{y}", "/a/{1x}"] {
+        let refused: bool = try { let _ = artery.route_captures(bad)?; false } catch { artery.RouteError { .. } => true }
+        assert refused
+    }
+}

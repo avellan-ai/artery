@@ -1,5 +1,5 @@
-/// The template language `@web.html(...)` holds, scanned into a flat list of steps. The scan is
-/// plain code: `@derive(web.Template)` runs it at compile time, and the tests here run it too.
+/// The template language `@artery.html(...)` holds, scanned into a flat list of steps. The scan is
+/// plain code: `@derive(artery.Template)` runs it at compile time, and the tests here run it too.
 ///
 ///     {path}                       a value: a field, a loop name, or `a.b` through struct fields
 ///     {#each path as name} .. {/each}
@@ -11,10 +11,10 @@
 /// (tag and attribute names, unquoted values, event handlers, `style`), and inside `<script>`,
 /// `<style>` and comments braces are plain text. Elements must be closed in order, and a block
 /// must start and end in the same element and context.
-namespace web
+namespace artery
 
 /// Where a hole sits, which decides how its value is escaped.
-pub enum web.TplCtx {
+pub enum artery.TplCtx {
     /// Element text: HTML-escaped.
     Text
     /// A quoted attribute value: HTML-escaped.
@@ -25,9 +25,9 @@ pub enum web.TplCtx {
     UrlPart { name: str }
 }
 
-pub enum web.TplOp {
+pub enum artery.TplOp {
     Static { text: str }
-    Hole { path: Vec<str>, ctx: web.TplCtx, at: u64 }
+    Hole { path: Vec<str>, ctx: artery.TplCtx, at: u64 }
     Each { path: Vec<str>, binder: str, at: u64 }
     EndEach
     If { path: Vec<str>, negate: bool, at: u64 }
@@ -36,7 +36,7 @@ pub enum web.TplOp {
 }
 
 /// Why a template was refused, at byte `at` of the template.
-pub struct web.TplError {
+pub struct artery.TplError {
     pub at: u64
     pub reason: str
 }
@@ -81,16 +81,16 @@ priv struct Scan {
     raw_end: str
     stack: Vec<str>
     blocks: Vec<Block>
-    ops: Vec<web.TplOp>
+    ops: Vec<artery.TplOp>
     text: str
 }
 
-priv fn tpl_err(at: u64, reason: str) -> web.TplError {
-    web.TplError { at, reason: reason.clone() }
+priv fn tpl_err(at: u64, reason: str) -> artery.TplError {
+    artery.TplError { at, reason: reason.clone() }
 }
 
 /// `at` as `line L, col C` of `src` (1-based), for messages.
-pub fn web.tpl_where(src: str, at: u64) -> str {
+pub fn artery.tpl_where(src: str, at: u64) -> str {
     let line: u64 = 1
     let col: u64 = 1
     let end: u64 = if at < src.len() { at } else { src.len() }
@@ -137,12 +137,12 @@ priv fn starts_at(src: str, i: u64, lit: str) -> bool {
 
 priv fn flush(mut st: Scan) {
     if st.text.len() > 0 {
-        st.ops.push(web.TplOp.Static { text: std.mem.take(mut st.text) })
+        st.ops.push(artery.TplOp.Static { text: std.mem.take(mut st.text) })
     }
 }
 
 /// Ends the tag being read at its `>`.
-priv fn end_tag(mut st: Scan, gt: u64) fails { web.TplError } {
+priv fn end_tag(mut st: Scan, gt: u64) fails { artery.TplError } {
     let at: u64 = if st.closing { st.tag_at } else { gt }
     st.tag = std.text.ascii_lower_str(st.tag)
     if st.closing {
@@ -170,7 +170,7 @@ priv fn end_tag(mut st: Scan, gt: u64) fails { web.TplError } {
 
 /// Reads the static bytes at `i` (never a `{` that opens a directive) and answers where the next
 /// step starts, adding what it read to the pending text.
-priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } {
+priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
     let c: u8 = src.byte(i)
     let next: u64 = i + 1
     match st.mode {
@@ -268,7 +268,7 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } {
 }
 
 /// `a.b.c` as its segments, or a refusal.
-priv fn parse_path(text: str, at: u64) -> Vec<str> fails { web.TplError } {
+priv fn parse_path(text: str, at: u64) -> Vec<str> fails { artery.TplError } {
     let t: str = text.trim()
     if t.len() == 0 { fail tpl_err(at, "an empty hole `{}`") }
     let segs: Vec<str> = t.split(".")
@@ -297,25 +297,25 @@ priv fn mode_name(m: Mode) -> str {
 }
 
 /// The context a hole at `at` gets, or why it may not sit there.
-priv fn hole_ctx(mut st: Scan, at: u64) -> web.TplCtx fails { web.TplError } {
+priv fn hole_ctx(mut st: Scan, at: u64) -> artery.TplCtx fails { artery.TplError } {
     match st.mode {
-        Mode.Text => web.TplCtx.Text,
+        Mode.Text => artery.TplCtx.Text,
         Mode.ValueDq | Mode.ValueSq => {
             let a: str = st.attr.clone()
             if a.starts_with("on") { fail tpl_err(at, "a hole in event handler attribute `$a` would run as JavaScript") }
             if a == "style" || a == "srcdoc" || a == "srcset" || a == "imagesrcset" {
                 fail tpl_err(at, "a hole in attribute `$a` is not allowed")
             }
-            let ctx: web.TplCtx = if is_url_attr(a) {
+            let ctx: artery.TplCtx = if is_url_attr(a) {
                 if st.value.len() == 0 && !st.value_dyn {
-                    web.TplCtx.UrlWhole { name: a }
+                    artery.TplCtx.UrlWhole { name: a }
                 } else if scheme_fixed(st.value) {
-                    web.TplCtx.UrlPart { name: a }
+                    artery.TplCtx.UrlPart { name: a }
                 } else {
                     fail tpl_err(at, "a hole in URL attribute `$a` must be its whole value, or follow a fixed path or scheme (`/notes/{id}`)")
                 }
             } else {
-                web.TplCtx.Attr { name: a }
+                artery.TplCtx.Attr { name: a }
             }
             st.value_dyn = true
             ctx
@@ -326,14 +326,14 @@ priv fn hole_ctx(mut st: Scan, at: u64) -> web.TplCtx fails { web.TplError } {
 }
 
 /// Opens a block at `at`, checking it starts in text or a plain attribute value.
-priv fn open_block(mut st: Scan, kind: BlockKind, at: u64) fails { web.TplError } {
+priv fn open_block(mut st: Scan, kind: BlockKind, at: u64) fails { artery.TplError } {
     let ok: bool = st.mode == Mode.Text || ((st.mode == Mode.ValueDq || st.mode == Mode.ValueSq) && !is_url_attr(st.attr) && !st.attr.starts_with("on"))
     if !ok { fail tpl_err(at, "a block cannot start in ${mode_name(st.mode)}") }
     st.blocks.push(Block { kind, mode: st.mode, attr: st.attr.clone(), depth: st.stack.len(), at })
 }
 
 /// Checks the innermost block can end (or turn to `{:else}`) at `at`, and pops it.
-priv fn close_block(mut st: Scan, want: str, at: u64) -> Block fails { web.TplError } {
+priv fn close_block(mut st: Scan, want: str, at: u64) -> Block fails { artery.TplError } {
     let n: u64 = st.blocks.len()
     if n == 0 { fail tpl_err(at, "{$want} with no open block") }
     let top: Block = st.blocks[n - 1].clone()
@@ -355,7 +355,7 @@ priv fn close_block(mut st: Scan, want: str, at: u64) -> Block fails { web.TplEr
 }
 
 /// Reads the directive whose `{` is at `i` and answers where the text after its `}` starts.
-priv fn directive(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } {
+priv fn directive(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
     let close: u64 = src.find_from("}", i) ?? src.len()
     if close >= src.len() { fail tpl_err(i, "`{` is never closed; write `{{` for a literal brace") }
     let body: str = src[i + 1..close].clone()
@@ -370,36 +370,36 @@ priv fn directive(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } 
         let bp: Vec<str> = parse_path(binder, i)?
         if bp.len() != 1 { fail tpl_err(i, "`{#each ... as $binder}` needs a plain name") }
         open_block(mut st, BlockKind.Each, i)?
-        st.ops.push(web.TplOp.Each { path, binder, at: i })
+        st.ops.push(artery.TplOp.Each { path, binder, at: i })
     } else if t == "/each" {
         let _ = close_block(mut st, "/each", i)?
-        st.ops.push(web.TplOp.EndEach)
+        st.ops.push(artery.TplOp.EndEach)
     } else if t.starts_with("#if ") {
         let rest: str = t[4..].trim()
         let negate: bool = rest.starts_with("!")
         let p: str = if negate { rest[1..].clone() } else { rest.clone() }
         let path: Vec<str> = parse_path(p, i)?
         open_block(mut st, BlockKind.If, i)?
-        st.ops.push(web.TplOp.If { path, negate, at: i })
+        st.ops.push(artery.TplOp.If { path, negate, at: i })
     } else if t == ":else" {
         let top: Block = close_block(mut st, ":else", i)?
         st.blocks.push(Block { kind: BlockKind.Else, ..top })
-        st.ops.push(web.TplOp.Else)
+        st.ops.push(artery.TplOp.Else)
     } else if t == "/if" {
         let _ = close_block(mut st, "/if", i)?
-        st.ops.push(web.TplOp.EndIf)
+        st.ops.push(artery.TplOp.EndIf)
     } else if t.starts_with("#") || t.starts_with("/") || t.starts_with(":") {
         fail tpl_err(i, "unknown block `{$t}`; blocks are {#each}, {#if}, {:else}, {/each}, {/if}")
     } else {
         let path: Vec<str> = parse_path(t, i)?
-        let ctx: web.TplCtx = hole_ctx(mut st, i)?
-        st.ops.push(web.TplOp.Hole { path, ctx, at: i })
+        let ctx: artery.TplCtx = hole_ctx(mut st, i)?
+        st.ops.push(artery.TplOp.Hole { path, ctx, at: i })
     }
     close + 1
 }
 
 /// `src` scanned into steps, or the first reason it is refused.
-pub fn web.scan_template(src: str) -> Vec<web.TplOp> fails { web.TplError } {
+pub fn artery.scan_template(src: str) -> Vec<artery.TplOp> fails { artery.TplError } {
     let st: Scan = Scan {
         mode: Mode.Text, tag: "", tag_at: 0, closing: false, self_closing: false, attr: "", value: "",
         value_dyn: false, raw_end: "", stack: [], blocks: [], ops: [], text: "",

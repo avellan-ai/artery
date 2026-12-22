@@ -1,12 +1,12 @@
-/// expect: `{owner}` is web.refusals.Person, which a template cannot write: give it a str or number field, or derive web.Template on it
-namespace web.refusals
+/// expect: `{owner}` is artery.refusals.Person, which a template cannot write: give it a str or number field, or derive artery.Template on it
+namespace artery.refusals
 
 pub struct Person {
     name: str
 }
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <p>{owner}</p>
     """)
 pub struct BadType {

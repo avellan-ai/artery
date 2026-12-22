@@ -2,14 +2,14 @@
 /// plus R2 and fetch for an end-to-end check of every binding.
 namespace bench
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <!doctype html>
     <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{content}</body></html>
     """)
 pub struct Layout {
     title: str
-    content: web.SafeHtml
+    content: artery.SafeHtml
 }
 
 pub struct Item {
@@ -18,8 +18,8 @@ pub struct Item {
     pub price: u64
 }
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <main>
       <h1>{heading}</h1>
       <table>{#each items as it}<tr><td><a href="/items/{it.slug}">{it.name}</a></td><td>{it.price}</td></tr>{/each}</table>
@@ -30,88 +30,88 @@ pub struct ListPage {
     items: Vec<bench.Item>
 }
 
-@derive(web.Routes)
+@derive(artery.Routes)
 pub service bench.App {
-    @web.get("/hello/{name}")
+    @artery.get("/hello/{name}")
     fn hello(name: str) -> str
 
-    @web.get("/page")
-    fn page() -> web.Response
+    @artery.get("/page")
+    fn page() -> artery.Response
 
-    @web.get("/kv")
-    fn kv(req: web.Request) -> str fails { web.BindingError }
+    @artery.get("/kv")
+    fn kv(req: artery.Request) -> str fails { artery.BindingError }
 
-    @web.post("/d1/setup")
-    fn d1_setup() -> str fails { web.BindingError }
+    @artery.post("/d1/setup")
+    fn d1_setup() -> str fails { artery.BindingError }
 
-    @web.get("/d1/{id}")
-    fn d1(id: i64) -> web.Response fails { web.BindingError }
+    @artery.get("/d1/{id}")
+    fn d1(id: i64) -> artery.Response fails { artery.BindingError }
 
-    @web.get("/r2")
-    fn r2() -> str fails { web.BindingError }
+    @artery.get("/r2")
+    fn r2() -> str fails { artery.BindingError }
 
-    @web.get("/fetch")
-    fn fetch() -> str fails { web.BindingError }
+    @artery.get("/fetch")
+    fn fetch() -> str fails { artery.BindingError }
 }
 
-@derive(web.Kv) @web.binding("KV")
+@derive(artery.Kv) @artery.binding("KV")
 pub service bench.Counts {
-    fn get(key: str) -> Option<str> fails { web.BindingError };
-    fn put(key: str, value: str) fails { web.BindingError };
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
 }
 
-@derive(web.D1) @web.binding("DB")
+@derive(artery.D1) @artery.binding("DB")
 pub service bench.Db {
-    fn query(sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError };
-    fn run(sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError };
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
 }
 
-@derive(web.R2) @web.binding("FILES")
+@derive(artery.R2) @artery.binding("FILES")
 pub service bench.Files {
-    fn get(key: str) -> Option<web.Object> fails { web.BindingError };
-    fn put(key: str, body: [u8], content_type: str) -> web.ObjectInfo fails { web.BindingError };
+    fn get(key: str) -> Option<artery.Object> fails { artery.BindingError };
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
 }
 
-pub layer bench.App.Live: bench.App needs { bench.Counts, bench.Db, bench.Files, web.Fetch } {
+pub layer bench.App.Live: bench.App needs { bench.Counts, bench.Db, bench.Files, artery.Fetch } {
     fn hello(name: str) -> str { "Hello, $name!\n" }
 
-    fn page() -> web.Response {
+    fn page() -> artery.Response {
         let items: Vec<bench.Item> = []
         for i in 0..20u64 {
             items.push(bench.Item { name: "Item <$i> & co", slug: "item-$i", price: 100 + i * 7 })
         }
-        web.Response.html(200, web.render(Layout { title: "Bench", content: web.render(ListPage { heading: "Twenty items", items }) }))
+        artery.Response.html(200, artery.render(Layout { title: "Bench", content: artery.render(ListPage { heading: "Twenty items", items }) }))
     }
 
     /// One KV read and one write. The write goes to a key of its own (the request's cf-ray),
     /// since KV takes about one write a second to any one key.
-    fn kv(req: web.Request) -> str fails { web.BindingError } {
+    fn kv(req: artery.Request) -> str fails { artery.BindingError } {
         let n: u64 = (std.num.parse_u64(bench.Counts.get("count")? ?? "0") ?? 0) + 1
         let key: str = "hit-".concat(req.header("cf-ray") ?? "local")
         bench.Counts.put(key, "$n")?
         "count $n, wrote $key\n"
     }
 
-    fn d1_setup() -> str fails { web.BindingError } {
+    fn d1_setup() -> str fails { artery.BindingError } {
         let _ = bench.Db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL)", [])?
         let _ = bench.Db.run("DELETE FROM items", [])?
         for i in 1..21i64 {
             let _ = bench.Db.run("INSERT INTO items (id, name, price) VALUES (?, ?, ?)", [
-                web.Value.Int { value: i }, web.Value.Text { value: "Item $i" }, web.Value.Int { value: 100 + i * 7 },
+                artery.Value.Int { value: i }, artery.Value.Text { value: "Item $i" }, artery.Value.Int { value: 100 + i * 7 },
             ])?
         }
         "seeded 20 items\n"
     }
 
     /// One D1 query: a row by id.
-    fn d1(id: i64) -> web.Response fails { web.BindingError } {
-        let rows: Vec<web.Row> = bench.Db.query("SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
-        if rows.len() == 0 { return web.Response.not_found() }
-        let r: web.Row = rows[0].clone()
-        web.Response.json(200, "{\"id\":${r.int("id")},\"name\":\"${r.text("name")}\",\"price\":${r.int("price")}}")
+    fn d1(id: i64) -> artery.Response fails { artery.BindingError } {
+        let rows: Vec<artery.Row> = bench.Db.query("SELECT id, name, price FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
+        if rows.len() == 0 { return artery.Response.not_found() }
+        let r: artery.Row = rows[0].clone()
+        artery.Response.json(200, "{\"id\":${r.int("id")},\"name\":\"${r.text("name")}\",\"price\":${r.int("price")}}")
     }
 
-    fn r2() -> str fails { web.BindingError } {
+    fn r2() -> str fails { artery.BindingError } {
         let _ = bench.Files.put("hello.txt", b"hello from blood", "text/plain")?
         match bench.Files.get("hello.txt")? {
             .Some(o) => "${o.content_type}: ${std.text.from_utf8_lossy(o.body)}\n",
@@ -119,8 +119,8 @@ pub layer bench.App.Live: bench.App needs { bench.Counts, bench.Db, bench.Files,
         }
     }
 
-    fn fetch() -> str fails { web.BindingError } {
-        let res: web.Response = web.fetch_url("https://example.com/")?
+    fn fetch() -> str fails { artery.BindingError } {
+        let res: artery.Response = artery.fetch_url("https://example.com/")?
         let body: str = res.text_body()
         let title: str = if body.contains("<title>Example Domain</title>") { "Example Domain" } else { "?" }
         "status ${res.status}, ${body.len()} bytes, title: $title\n"

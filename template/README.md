@@ -10,9 +10,9 @@ npx artery deploy    # build and cf deploy
 ```
 
 - `app/app.blood`: the bindings as services (`Notes`, a KV namespace, and `Files`, an R2
-  bucket), routes (`@derive(web.Routes)` on `{{PKG}}.App`), the layer that implements them
-  (`{{PKG}}.App.Live`), and templates (`@derive(web.Template)`).
+  bucket), routes (`@derive(artery.Routes)` on `{{PKG}}.App`), the layer that implements them
+  (`{{PKG}}.App.Live`), and templates (`@derive(artery.Template)`).
 - `app/app_tests.blood`: tests,
-  `provide { web.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } { .. }`.
+  `provide { artery.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } { .. }`.
 - `cloudflare.config.ts`: the Worker's name, variables and bindings. `artery build` checks
-  that every `@web.binding("NAME")` is there, as the right kind.
+  that every `@artery.binding("NAME")` is there, as the right kind.

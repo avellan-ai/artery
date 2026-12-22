@@ -13,12 +13,12 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 
 | | Status | Where |
 |---|---|---|
-| `@derive(web.Template)` + `@web.html("""...""")`: compile-time templates, context escaping, compile errors | ✅ | `web/template.blood`, `web/template_scan.blood` |
-| Escaping HTML builder with trailing closures | ✅ | `web/html.blood` |
-| `@derive(web.Routes)` on a service: typed path params, 404/405 + `Allow`, HEAD, `web.Fail` errors | ✅ | `web/routes.blood`, `web/router.blood` |
-| Bindings as services: `web.Kv`, `web.D1`, `web.R2`, `web.Fetch`, `web.Vars` | ✅ | `web/bindings.blood`, `web/d1.blood`, `web/r2.blood`, `web/fetch.blood` |
-| Test layers for every binding, bundled as `web.Testing` | ✅ | same files |
-| Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `web_host/host.blood`, `js/shim.mjs` |
+| `@derive(artery.Template)` + `@artery.html("""...""")`: compile-time templates, context escaping, compile errors | ✅ | `artery/template.blood`, `artery/template_scan.blood` |
+| Escaping HTML builder with trailing closures | ✅ | `artery/html.blood` |
+| `@derive(artery.Routes)` on a service: typed path params, 404/405 + `Allow`, HEAD, `artery.Fail` errors | ✅ | `artery/routes.blood`, `artery/router.blood` |
+| Bindings as services: `artery.Kv`, `artery.D1`, `artery.R2`, `artery.Fetch`, `artery.Vars` | ✅ | `artery/bindings.blood`, `artery/d1.blood`, `artery/r2.blood`, `artery/fetch.blood` |
+| Test layers for every binding, bundled as `artery.Testing` | ✅ | same files |
+| Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `artery_host/host.blood`, `js/shim.mjs` |
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
@@ -31,33 +31,33 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 ```blood
 namespace hello
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <main><h1>Hello, {name}!</h1><p><a href="/">Back</a></p></main>
     """)
 pub struct HelloPage {
     name: str
 }
 
-@derive(web.Routes)
+@derive(artery.Routes)
 pub service hello.App {
-    @web.get("/")
-    fn home() -> web.Response
+    @artery.get("/")
+    fn home() -> artery.Response
 
-    @web.get("/hello/{name}")
-    fn hello(name: str) -> web.Response
+    @artery.get("/hello/{name}")
+    fn hello(name: str) -> artery.Response
 
-    @web.get("/api/add/{a}/{b}")
-    fn add(a: i64, b: i64) -> web.Response
+    @artery.get("/api/add/{a}/{b}")
+    fn add(a: i64, b: i64) -> artery.Response
 }
 
-pub layer hello.App.Live: hello.App needs { web.Vars } {
-    fn home() -> web.Response { .. web.Vars.get("GREETING") .. }
-    fn hello(name: str) -> web.Response {
-        page("Hello", web.render(HelloPage { name: name.clone() }))
+pub layer hello.App.Live: hello.App needs { artery.Vars } {
+    fn home() -> artery.Response { .. artery.Vars.get("GREETING") .. }
+    fn hello(name: str) -> artery.Response {
+        page("Hello", artery.render(HelloPage { name: name.clone() }))
     }
-    fn add(a: i64, b: i64) -> web.Response {
-        web.Response.json(200, "{\"sum\":${a + b}}")
+    fn add(a: i64, b: i64) -> artery.Response {
+        artery.Response.json(200, "{\"sum\":${a + b}}")
     }
 }
 ```
@@ -66,63 +66,63 @@ and its tests (`app/app_tests.blood`) route the real app natively, with every bi
 
 ```blood
 test "typed parameters, 404 and 405" {
-    provide { web.Testing, hello.App.Live } {
+    provide { artery.Testing, hello.App.Live } {
         assert get("/api/add/2/-5").text_body() == "{\"sum\":-3}"
         assert get("/api/add/2/x").status == 404     // b is an i64
         assert get("/nope").status == 404
-        assert hello.App.handle(web.Request.of("POST", "/")).status == 405
+        assert hello.App.handle(artery.Request.of("POST", "/")).status == 405
     }
 }
 ```
 
 ## Routing
 
-`@derive(web.Routes)` on a service writes one function,
-`fn {T}.handle(req: web.Request) -> web.Response needs { {T} }`. Because the routes are a
+`@derive(artery.Routes)` on a service writes one function,
+`fn {T}.handle(req: artery.Request) -> artery.Response needs { {T} }`. Because the routes are a
 service's operations, a route's implementation can `needs { .. }` anything (on its layer), which
 a table of function pointers could not (`fn(..) needs { S }` is not a type in Blood).
 
-- **Attributes:** `@web.get`, `@web.post`, `@web.put`, `@web.patch`, `@web.delete`, each with
-  the path: `@web.get("/notes/{id}")` or `@web.get(path: "/notes/{id}")`. They are plain
+- **Attributes:** `@artery.get`, `@artery.post`, `@artery.put`, `@artery.patch`, `@artery.delete`, each with
+  the path: `@artery.get("/notes/{id}")` or `@artery.get(path: "/notes/{id}")`. They are plain
   marker traits (`pub trait get {}`); the deriver reads them from each operation's attributes.
 - **Paths:** literal segments, `{name}` for one segment (percent-decoded), and a final
   `{*name}` for the rest of the path.
 - **Parameters, by type:** `str`, `u64`, `i64` come from the path segment of the same name;
-  `web.Request` is the request. A typed segment that doesn't parse (`/notes/abc` for
+  `artery.Request` is the request. A typed segment that doesn't parse (`/notes/abc` for
   `id: u64`) doesn't match, so it falls through to later routes and then 404.
-- **Results:** `web.Response` as is; `web.SafeHtml` or any template (a `web.Template` type) as a
+- **Results:** `artery.Response` as is; `artery.SafeHtml` or any template (a `artery.Template` type) as a
   200 HTML page; `str` as 200 text.
-- **Failures:** an operation may declare one failure type that implements `web.Fail`
-  (`fn response(e: Self) -> web.Response`); the dispatcher catches it and answers with that.
-  `web.BindingError` (what every binding fails with) is a 500 whose reason goes to the Worker
-  log (`web.Response.log`, written with `console.error`), not to the client.
+- **Failures:** an operation may declare one failure type that implements `artery.Fail`
+  (`fn response(e: Self) -> artery.Response`); the dispatcher catches it and answers with that.
+  `artery.BindingError` (what every binding fails with) is a 500 whose reason goes to the Worker
+  log (`artery.Response.log`, written with `console.error`), not to the client.
 - **Order and misses:** routes are tried in declaration order: method (HEAD runs GET routes; the
   shim drops the body), path, typed guards. No match is a 404, or a 405 with `Allow` when the
-  path exists under other methods (`web.unmatched`, from a `METHOD /pattern` table the derive
+  path exists under other methods (`artery.unmatched`, from a `METHOD /pattern` table the derive
   writes as a string).
 - **Compile errors** (fixtures in `tests/refusals/route_*.blood`), for example:
   - `` `note`'s path "/notes/{id}" has {id}, but `note` has no parameter `id` ``
-  - `` `hello`'s parameter `who` is not in its path "/hello/{name}" (write {who} in the path, or take web.Request) ``
-  - `` `home` needs a route attribute: @web.get("/path"), @web.post, @web.put, @web.patch or @web.delete ``
-  - `` `page`'s parameter `n` is a type routes cannot fill: use str, u64 or i64 for a path segment, or web.Request ``
+  - `` `hello`'s parameter `who` is not in its path "/hello/{name}" (write {who} in the path, or take artery.Request) ``
+  - `` `home` needs a route attribute: @artery.get("/path"), @artery.post, @artery.put, @artery.patch or @artery.delete ``
+  - `` `page`'s parameter `n` is a type routes cannot fill: use str, u64 or i64 for a path segment, or artery.Request ``
   - `` `files`'s path "/f/{*rest}/x": {*rest} (the rest of the path) goes last ``
 
-What the derive writes is deliberately small: per route, `if web.route_hit(req, M, P) { let
-route_p = web.route_params(req, P); if <typed guards> { return <op call, converted> } }`, then
-`web.unmatched(req, table)`. The matching, parsing and 404/405 logic are ordinary functions in
-`web/router.blood`, tested directly.
+What the derive writes is deliberately small: per route, `if artery.route_hit(req, M, P) { let
+route_p = artery.route_params(req, P); if <typed guards> { return <op call, converted> } }`, then
+`artery.unmatched(req, table)`. The matching, parsing and 404/405 logic are ordinary functions in
+`artery/router.blood`, tested directly.
 
 Limits: one failure type per operation (catching several needs a destructuring arm per type,
 as pkg/http does; not written yet); no query-string or form parameters by attribute (read them
-from `web.Request`); no route prefixes or mounting; no reverse URL builders.
+from `artery.Request`); no route prefixes or mounting; no reverse URL builders.
 
 ## Templates
 
 ### What it looks like
 
 ```blood
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     <article class="note"><h1>{title}</h1>{#each tags as t}<span class="tag">{t}</span>{/each}{#if draft}<em>draft</em>{/if}</article>
     """)
 pub struct NotePage {
@@ -131,11 +131,11 @@ pub struct NotePage {
     draft: bool
 }
 
-web.render(NotePage { title: "Fish & <chips>", tags: ["a"], draft: true }).into_str()
+artery.render(NotePage { title: "Fish & <chips>", tags: ["a"], draft: true }).into_str()
 // <article class="note"><h1>Fish &amp; &lt;chips&gt;</h1><span class="tag">a</span><em>draft</em></article>
 ```
 
-The test (`web/template_tests.blood`) asserts the exact bytes.
+The test (`artery/template_tests.blood`) asserts the exact bytes.
 
 Language:
 
@@ -152,8 +152,8 @@ What a hole may hold, decided from the field's type at compile time:
 |---|---|---|
 | `str` | escaped `& < > " '` | escaped |
 | `u64`, `i64` | decimal | decimal |
-| `web.SafeHtml` | written as is | refused |
-| a struct that derives `web.Template` | its `render` | refused |
+| `artery.SafeHtml` | written as is | refused |
+| a struct that derives `artery.Template` | its `render` | refused |
 | `bool` | refused ("use {#if}") | refused |
 | anything else (incl. `u32`, `Option`, floats) | refused, with the type named | refused |
 
@@ -177,33 +177,33 @@ refused. Blocks may sit in attribute values: `class="by {#if staff}staff{:else}g
 Nested components:
 
 ```blood
-@derive(web.Template)
-@web.html(r#"<a class="tag" href="/tags/{slug}">{label}</a>"#)
+@derive(artery.Template)
+@artery.html(r#"<a class="tag" href="/tags/{slug}">{label}</a>"#)
 pub struct TagLink { slug: str, label: str }
 
-@derive(web.Template)
-@web.html("""
+@derive(artery.Template)
+@artery.html("""
     {header}<main>{#each links as l}{l}{/each}{body}</main>
     """)
-pub struct Page { header: Header, links: Vec<TagLink>, body: web.SafeHtml }
+pub struct Page { header: Header, links: Vec<TagLink>, body: artery.SafeHtml }
 ```
 
 A compile error reads like this (from `blood check`; fixtures in `tests/refusals/`):
 
 ```
-[expand] rejected derive_attr: @web.html template, line 1, col 5: `titel` is not a field of BadField (its fields: title, tags) (Template_for_BadField) (in tests/refusals/unknown_field.blood:4:1)
-  hint: from `@derive` on `web.refusals.BadField`
+[expand] rejected derive_attr: @artery.html template, line 1, col 5: `titel` is not a field of BadField (its fields: title, tags) (Template_for_BadField) (in tests/refusals/unknown_field.blood:4:1)
+  hint: from `@derive` on `artery.refusals.BadField`
 ```
 
 ### How it works
 
-- `trait web.Template { fn render(v: Self, mut h: web.Html) }` has
-  `@deriver(web.derive_template, attr_owner: web.html, uses: [web.Html.static_markup, web.Html.text, ...])`.
-- `@web.html(...)` is possible because `attr_owner` lets a trait read the attributes of
-  another trait. `web.html` is a marker trait, `@deriver(web.derive_html_attr, attrs: web.HtmlAttrs) pub trait html {}`;
+- `trait artery.Template { fn render(v: Self, mut h: artery.Html) }` has
+  `@deriver(artery.derive_template, attr_owner: artery.html, uses: [artery.Html.static_markup, artery.Html.text, ...])`.
+- `@artery.html(...)` is possible because `attr_owner` lets a trait read the attributes of
+  another trait. `artery.html` is a marker trait, `@deriver(artery.derive_html_attr, attrs: artery.HtmlAttrs) pub trait html {}`;
   an owner trait must have a deriver function, so this one refuses if anyone derives it. The
   leading unlabeled argument lands in the attrs struct's first field (`src`).
-- The deriver (`@budget(max_steps: 5000000)`) calls `web.scan_template`, the same function the
+- The deriver (`@budget(max_steps: 5000000)`) calls `artery.scan_template`, the same function the
   runtime tests call, then walks the steps with a frame stack, resolving each path against the
   schema's types, and emits one `render` body: `static_markup` calls for template text, one
   escaping call per hole, `ExprNode.For` for `#each`, `if_expr` for `#if`, and a trait call for
@@ -222,14 +222,14 @@ A compile error reads like this (from `blood check`; fixtures in `tests/refusals
 - **One-line templates:** `"""` needs a newline after it; use `r#"..."#` for one-liners.
   Multi-line templates keep their newlines and inner indentation in the output.
 - Attribute strings are capped at 64 KiB (`std.meta.MAX_ATTR_TEXT_BYTES`).
-- `web.Html.static_markup` must be `pub` for derived code to call it, so it's a soft seal
+- `artery.Html.static_markup` must be `pub` for derived code to call it, so it's a soft seal
   (documented as "for derived code"), like pkg/http's `raw`. `SafeHtml` itself is sealed:
   only `Html.finish` and the explicit `SafeHtml.trusted` make one.
 
 ### The builder (layer a)
 
 ```blood
-let h = web.Html.new()
+let h = artery.Html.new()
 h.article(class: "note") { h =>
     h.h1 { h => h.text(n.title) }
     h.ul(.{}) { h =>
@@ -237,10 +237,10 @@ h.article(class: "note") { h =>
     }
     h.a(href: user_url) { h => h.text("profile") }   // javascript: URLs become about:invalid#blocked
 }
-let page: web.SafeHtml = h.finish()
+let page: artery.SafeHtml = h.finish()
 ```
 
-Labeled arguments are sugar for an options struct (`web.Attrs`, all fields defaulted), so
+Labeled arguments are sugar for an options struct (`artery.Attrs`, all fields defaulted), so
 `h.article(class: "note")` is `h.article(.{ class: "note" })`; elements without attributes
 take none (`h.h1 { h => ... }`). Closures are second-class in Blood (call arguments only),
 which is exactly what a nesting builder needs. Escaping mirrors pkg/http's `HtmlBuf` (copied,
@@ -248,36 +248,36 @@ not depended on: pkg/http brings net/tls capabilities and wasm support is unknow
 
 ## Bindings
 
-Every binding is a service a layer names in `needs`, with a `.Live` layer (in `web_host`, over
-the shim's JSPI imports) and a test layer (in `web`). The binding name is the Worker env name.
+Every binding is a service a layer names in `needs`, with a `.Live` layer (in `artery_host`, over
+the shim's JSPI imports) and a test layer (in `artery`). The binding name is the Worker env name.
 
 | Service | Operations | Test layer |
 |---|---|---|
-| `web.Kv` | `get(binding, key) -> Option<str>`, `put`, `delete` | `web.Kv.Memory` |
-| `web.D1` | `query(binding, sql, params: Vec<web.Value>) -> Vec<web.Row>`, `run(..) -> web.D1Run { changes, last_row_id }` | `web.D1.Fake` + `web.D1Control.answer(sql, rows)` / `.log()` |
-| `web.R2` | `get(binding, key) -> Option<web.Object>`, `put(binding, key, body: [u8], content_type)`, `delete` | `web.R2.Memory` |
-| `web.Fetch` | `send(web.Request) -> web.Response` (and `web.fetch_url(url)`) | `web.Fetch.Fake` + `web.FetchControl.reply(url, res)` / `.sent()` |
-| `web.Vars` | `get(name) -> Option<str>` | `web.Vars.Memory` + `web.VarsControl.set` |
+| `artery.Kv` | `get(binding, key) -> Option<str>`, `put`, `delete` | `artery.Kv.Memory` |
+| `artery.D1` | `query(binding, sql, params: Vec<artery.Value>) -> Vec<artery.Row>`, `run(..) -> artery.D1Run { changes, last_row_id }` | `artery.D1.Fake` + `artery.D1Control.answer(sql, rows)` / `.log()` |
+| `artery.R2` | `get(binding, key) -> Option<artery.Object>`, `put(binding, key, body: [u8], content_type)`, `delete` | `artery.R2.Memory` |
+| `artery.Fetch` | `send(artery.Request) -> artery.Response` (and `artery.fetch_url(url)`) | `artery.Fetch.Fake` + `artery.FetchControl.reply(url, res)` / `.sent()` |
+| `artery.Vars` | `get(name) -> Option<str>` | `artery.Vars.Memory` + `artery.VarsControl.set` |
 
-All fail with `web.BindingError { binding, reason }`. `web.Value` is `Null | Int | Real | Text |
-Blob`; `web.Row` has `.get(col)`, `.text(col)`, `.int(col)`, `.is_null(col)`.
+All fail with `artery.BindingError { binding, reason }`. `artery.Value` is `Null | Int | Real | Text |
+Blob`; `artery.Row` has `.get(col)`, `.text(col)`, `.int(col)`, `.is_null(col)`.
 
 ```blood
-fn d1(id: i64) -> web.Response fails { web.BindingError } {
-    let rows = web.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
-    if rows.len() == 0 { return web.Response.not_found() }
-    web.Response.json(200, "{\"name\":\"${rows[0].text("name")}\"}")
+fn d1(id: i64) -> artery.Response fails { artery.BindingError } {
+    let rows = artery.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
+    if rows.len() == 0 { return artery.Response.not_found() }
+    artery.Response.json(200, "{\"name\":\"${rows[0].text("name")}\"}")
 }
 ```
 
-`web.D1.Fake` is not a SQL engine: a test sets the rows a given statement answers and checks
+`artery.D1.Fake` is not a SQL engine: a test sets the rows a given statement answers and checks
 the log of what ran (`SELECT ... WHERE id = ? [3]`). Real SQL runs under `artery dev`.
 
-Bundles: `web.Testing` (every test layer) for tests, `web.host.Worker` (`web.host.Sys` and
+Bundles: `artery.Testing` (every test layer) for tests, `artery.host.Worker` (`artery.host.Sys` and
 every `.Live` layer) for the module entry. A `provide` may list layers the body doesn't use.
 
-Wire formats (all little-endian, `web/wire.blood`, `web/d1.blood`, `web/fetch.blood`,
-`web/r2.blood`, mirrored in `js/shim.mjs`): the request as length-prefixed fields; D1 values
+Wire formats (all little-endian, `artery/wire.blood`, `artery/d1.blood`, `artery/fetch.blood`,
+`artery/r2.blood`, mirrored in `js/shim.mjs`): the request as length-prefixed fields; D1 values
 as a tag byte and payload, rows as columns then values; a fetch response as status, header
 lines, body; an R2 object as content type then body. A call that produces bytes returns their
 length (-1 none, -2 error with the message pending) and `artery_take` copies them in.
@@ -299,11 +299,11 @@ How an app is put together:
 - `package.json` has `"artery": { "package": "hello", "app": "hello.App", "layer": "hello.App.Live" }`
   and dev dependencies on `artery` (`file:` this checkout for now), `cf`, and `wrangler` (cf dev
   needs a dev server installed in the project).
-- `.artery/web` and `.artery/web_host` are **copies** of the framework's packages, synced on
+- `.artery/artery` and `.artery/artery_host` are **copies** of the framework's packages, synced on
   every command. Blood refuses symlinked package folders ("a package path is a real directory
   inside the checkout") and a `.Path` dependency must be a workspace member, so a copy it is.
 - `.artery/worker` is generated: the `@export("artery_handle")` entry with
-  `provide { web.host.Worker, <layer> } { web.host.respond(<app>.handle(web.host.request(req))) }`,
+  `provide { artery.host.Worker, <layer> } { artery.host.respond(<app>.handle(artery.host.request(req))) }`,
   in its own package because `--allow-undefined` (so the shim fills the imports) breaks native
   test links when it sits in the app's package. So the per-app boilerplate is gone from the
   app; the tool writes it.
@@ -318,11 +318,11 @@ JS shim (js/shim.mjs)                     Blood module (wasm32-unknown-unknown c
 ---------------------                     ----------------------------------------------
 encode Request -> bytes --blood_alloc-->
 promising(artery_handle)(ptr, len) ----->  artery_handle(req: [u8]) -> u32
-                                             provide { web.host.Worker, app.App.Live }
-env.artery_kv_get / _d1 / _fetch /  <----      web.Kv.get(..), web.D1.query(..), ..
+                                             provide { artery.host.Worker, app.App.Live }
+env.artery_kv_get / _d1 / _fetch /  <----      artery.Kv.get(..), artery.D1.query(..), ..
   _r2_* (WebAssembly.Suspending)               (the Blood stack is suspended meanwhile)
 env.artery_take                   <-----       copies the answer in
-env.artery_respond(status, headers, body) <-- web.host.respond(res)
+env.artery_respond(status, headers, body) <-- artery.host.respond(res)
 new Response(...)
 ```
 
@@ -342,9 +342,9 @@ Node 24 via Volta. `export PATH=$HOME/.blood/bin:$HOME/.local/opt/llvm-20.1.8/bi
 ## Repo layout
 
 ```
-web/            the framework (pure Blood, native-testable): html, templates, routes, router,
+artery/         the framework (pure Blood, native-testable): html, templates, routes, router,
                 http types, wire formats, bindings + test layers
-web_host/       the Worker side: extern service (env.artery_* imports), .Live layers, bundle
+artery_host/    the Worker side: extern service (env.artery_* imports), .Live layers, bundle
 js/shim.mjs     the JS host: instance pool, JSPI imports, marshalling (copied into each app's build/)
 bin/artery.mjs  the CLI; template/ is what `artery new` copies
 tests/refusals/ compile-fail fixtures + check.sh
@@ -398,7 +398,7 @@ roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 3. **Routing:** several failure types per route; query/form/header parameters by attribute;
    mounting sub-services; reverse URLs.
 4. **D1 fake** has no SQL engine; a real SQLite for native tests would need FFI (pkg/sql?).
-5. **Framework distribution:** apps get copies of `web`/`web_host` from a `file:` npm
+5. **Framework distribution:** apps get copies of `artery`/`artery_host` from a `file:` npm
    dependency. A Git source (`Dep { source: .Git { url, tag, path } }`) would be the Blood way
    once there's a repo.
 6. **Compiler rough edges seen** (pre-alpha): a layer implementing two services that share an op
@@ -410,10 +410,9 @@ roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 
 ## Decisions for Matthew
 
-- **GitHub repo:** create `matthewp/artery`, public or private? (Nothing is pushed yet.)
-- **Namespace:** keep the Blood namespace `web` (`@derive(web.Template)`, `web.Kv`) or rename it
-  `artery` (`@derive(artery.Template)`, `@artery.html`, `artery.Kv`)? A mechanical rename now;
-  harder later.
+- **GitHub repo:** private `matthewp/artery` (decided 2026-12-22); public needs his OK.
+- **Namespace:** `artery` (renamed from `web` 2026-12-22): `@derive(artery.Template)`,
+  `@artery.html`, `artery.Routes`, `artery.Kv`.
 - **Distribution:** npm `file:`/Git for the CLI, and a Blood Git dependency for the packages,
   once there is a repo.
 - **Next priorities:** the CPU gap, more route parameter sources, cron/DOs, or a Book-style

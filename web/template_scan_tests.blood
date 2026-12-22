@@ -1,0 +1,69 @@
+namespace web
+
+priv fn scan_error(src: str) -> str {
+    try {
+        let _ = web.scan_template(src)?
+        "ok"
+    } catch {
+        web.TplError { at, reason } => "${web.tpl_where(src, at)}: $reason",
+    }
+}
+
+priv fn check_ops(src: str) -> str {
+    let ops: Vec<web.TplOp> = web.scan_template(src) ?? []
+    let out: str = ""
+    for op in ops {
+        let piece: str = match op {
+            web.TplOp.Static { text } => "S($text)",
+            web.TplOp.Hole { path, ctx, .. } => {
+                let c: str = match ctx {
+                    web.TplCtx.Text => "text",
+                    web.TplCtx.Attr { name } => "attr:$name",
+                    web.TplCtx.UrlWhole { name } => "url:$name",
+                    web.TplCtx.UrlPart { name } => "urlpart:$name",
+                }
+                "H(${std.text.join(path, ".")} $c)"
+            },
+            web.TplOp.Each { path, binder, .. } => "E(${std.text.join(path, ".")} $binder)",
+            web.TplOp.EndEach => "/E",
+            web.TplOp.If { path, negate, .. } => if negate { "I(!${std.text.join(path, ".")})" } else { "I(${std.text.join(path, ".")})" },
+            web.TplOp.Else => "ELSE",
+            web.TplOp.EndIf => "/I",
+        }
+        out.push(piece)
+    }
+    out
+}
+
+test "scan splits text, holes and blocks" {
+    assert check_ops("<article class=\"note\"><h1>{title}</h1>{#each tags as t}<span class=\"tag\">{t}</span>{/each}{#if draft}<em>draft</em>{/if}</article>")
+        == "S(<article class=\"note\"><h1>)H(title text)S(</h1>)E(tags t)S(<span class=\"tag\">)H(t text)S(</span>)/EI(draft)S(<em>draft</em>)/IS(</article>)"
+}
+
+test "scan knows attribute and URL contexts" {
+    assert check_ops("<a href=\"{url}\" title='{t}'>x</a>") == "S(<a href=\")H(url url:href)S(\" title=')H(t attr:title)S('>x</a>)"
+    assert check_ops("<a href=\"/notes/{id}?q={q}\">x</a>") == "S(<a href=\"/notes/)H(id urlpart:href)S(?q=)H(q urlpart:href)S(\">x</a>)"
+    assert check_ops("<p class=\"a {#if on}b{:else}c{/if}\">x</p>") == "S(<p class=\"a )I(on)S(b)ELSES(c)/IS(\">x</p>)"
+}
+
+test "scan leaves script, style and comments alone" {
+    assert check_ops("<script>if (a) { b() }</script><!-- {x} --><p>{{y}}</p>") == "S(<script>if (a) { b() }</script><!-- {x} --><p>{y}</p>)"
+}
+
+test "scan refuses unsafe hole positions" {
+    assert scan_error("<p onclick=\"{x}\">a</p>") == "line 1, col 13: a hole in event handler attribute `onclick` would run as JavaScript"
+    assert scan_error("<{tag}>") == "line 1, col 2: a hole cannot be a tag name"
+    assert scan_error("<p class={c}>a</p>") == "line 1, col 10: quote an attribute value that holds a hole: `class=\"{...}\"`"
+    assert scan_error("<a href=\"java{x}\">a</a>") == "line 1, col 14: a hole in URL attribute `href` must be its whole value, or follow a fixed path or scheme (`/notes/{id}`)"
+    assert scan_error("<p style=\"color: {c}\">a</p>") == "line 1, col 18: a hole in attribute `style` is not allowed"
+}
+
+test "scan refuses unbalanced markup and blocks" {
+    assert scan_error("<div><p>a</div>") == "line 1, col 10: </div> closes <p>"
+    assert scan_error("<div>{#if x}</div>{/if}") == "line 1, col 13: </div> closes an element opened outside its {#each} or {#if} block"
+    assert scan_error("{#if x}<p>{/if}</p>") == "line 1, col 11: {/if} leaves <p> open inside the block"
+    assert scan_error("{#each xs as x}a") == "line 1, col 1: {#each} is never closed"
+    assert scan_error("<p>{title</p>") == "line 1, col 4: `{` is never closed; write `{{` for a literal brace"
+    assert scan_error("<p>{#for x}</p>") == "line 1, col 4: unknown block `{#for x}`; blocks are {#each}, {#if}, {:else}, {/each}, {/if}"
+    assert scan_error("<img src=\"{u}\"><br/><p>ok</p>") == "ok"
+}

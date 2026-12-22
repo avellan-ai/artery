@@ -1,0 +1,366 @@
+/// Compile-time HTML templates:
+///
+///     @derive(web.Template)
+///     @web.html("""
+///         <article class="note"><h1>{title}</h1>{#each tags as t}<span class="tag">{t}</span>{/each}</article>
+///         """)
+///     pub struct NotePage { title: str, tags: Vec<str> }
+///
+/// The deriver scans the template when the program is compiled (`web.scan_template`), checks that
+/// every hole names a real field of a type it can write, picks the escaping from where the hole
+/// sits, and writes a `render` that appends to a `web.Html`. A wrong template is a compile error.
+namespace web
+
+/// What `@web.html(...)` holds: the template.
+pub struct web.HtmlAttrs {
+    pub src: str = ""
+}
+
+/// The attribute `@web.html("...")`: it carries a `@derive(web.Template)` struct's template.
+/// Never derived itself.
+@deriver(web.derive_html_attr, attrs: web.HtmlAttrs)
+pub trait html {}
+
+/// A value that writes itself as HTML.
+@deriver(
+    web.derive_template,
+    attr_owner: web.html,
+    uses: [
+        web.Html.static_markup,
+        web.Html.text,
+        web.Html.attr_text,
+        web.Html.attr_url,
+        web.Html.url_part,
+        web.Html.u64,
+        web.Html.i64,
+        web.Html.safe,
+    ],
+)
+pub trait Template {
+    fn render(v: Self, mut h: web.Html)
+}
+
+/// `v` rendered on its own, as a document.
+pub fn web.render<T: web.Template>(v: T) -> web.SafeHtml {
+    let h: web.Html = web.Html.new()
+    web.Template.render(v, mut h)
+    h.finish()
+}
+
+@budget(max_steps: 1000)
+pub fn web.derive_html_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@web.html(...)` is the template of `@derive(web.Template)`: derive `web.Template`, not `web.html`" }
+}
+
+priv struct Fns {
+    static_markup: std.meta.Def
+    text: std.meta.Def
+    attr_text: std.meta.Def
+    attr_url: std.meta.Def
+    url_part: std.meta.Def
+    u64: std.meta.Def
+    i64: std.meta.Def
+    safe: std.meta.Def
+}
+
+/// A name a `{#each}` brought into scope.
+priv struct Bound {
+    name: str
+    ty: std.meta.Ty
+}
+
+@derive(Copy, Eq)
+priv enum FrameKind { Root, Each, If }
+
+/// Statements being collected for the template's top level or one open block.
+priv struct Frame {
+    kind: FrameKind
+    stmts: Vec<std.meta.Expr>
+    else_stmts: Vec<std.meta.Expr>
+    in_else: bool
+    cond: std.meta.Expr
+    seq: std.meta.Expr
+    elem: std.meta.Ty
+    binder: str
+}
+
+priv fn refuse(src: str, at: u64, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: "@web.html template, ${web.tpl_where(src, at)}: $reason" }
+}
+
+priv fn local_name(binder: str) -> str {
+    "tpl_".concat(binder)
+}
+
+priv fn type_name(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => "str",
+        std.meta.TyNode.Bool => "bool",
+        std.meta.TyNode.Scalar { .. } => "a number",
+        std.meta.TyNode.View { elem } => type_name(s, elem),
+        std.meta.TyNode.Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            if info.path.len() > 0 { info.path.clone() } else { info.name.clone() }
+        },
+        std.meta.TyNode.Slice { .. } => "a slice",
+        _ => "this type",
+    }
+}
+
+priv fn unview(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.View { elem } => elem,
+        _ => ty,
+    }
+}
+
+priv fn field_names(fields: Vec<std.meta.Field>) -> str {
+    let names: Vec<str> = []
+    for f in fields { names.push(f.name.clone()) }
+    std.text.join(names, ", ")
+}
+
+/// The expression and type `path` names: a `{#each}` name (innermost first) or a field of the
+/// target, then fields of structs after each `.`.
+priv fn resolve(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    v: std.meta.Expr,
+    fields: Vec<std.meta.Field>,
+    target: str,
+    bound: Vec<Bound>,
+    path: Vec<str>,
+    src: str,
+    at: u64,
+) -> (std.meta.Expr, std.meta.Ty) fails { std.meta.Refused } {
+    let first: str = path[0].clone()
+    let found: bool = false
+    let e: std.meta.Expr = std.meta.unit(mut b)
+    let ty: std.meta.Ty = std.meta.Ty { id: 0 }
+    let k: u64 = bound.len()
+    while k > 0 && !found {
+        k -= 1
+        if bound[k].name == first {
+            e = std.meta.local(mut b, local_name(first))
+            ty = bound[k].ty
+            found = true
+        }
+    }
+    if !found {
+        for f in fields {
+            if !found && f.name == first {
+                e = std.meta.field_expr(mut b, v, first)
+                ty = f.ty
+                found = true
+            }
+        }
+    }
+    if !found {
+        fail refuse(src, at, "`$first` is not a field of $target (its fields: ${field_names(fields)})")
+    }
+    for i in 1..path.len() {
+        let seg: str = path[i].clone()
+        let inner: std.meta.Ty = unview(s, ty)
+        let next_fields: Vec<std.meta.Field> = match std.meta.ty_node(s, inner) {
+            std.meta.TyNode.Named { def, .. } => match std.meta.def_info(s, def).shape {
+                std.meta.DefShape.Struct { fields: fs, .. } => fs,
+                _ => fail refuse(src, at, "`${path[i - 1]}` is ${type_name(s, inner)}, not a struct, so it has no `.$seg`"),
+            },
+            _ => fail refuse(src, at, "`${path[i - 1]}` is ${type_name(s, inner)}, not a struct, so it has no `.$seg`"),
+        }
+        let hit: bool = false
+        for f in next_fields {
+            if !hit && f.name == seg {
+                e = std.meta.field_expr(mut b, e, seg)
+                ty = f.ty
+                hit = true
+            }
+        }
+        if !hit {
+            fail refuse(src, at, "`$seg` is not a field of ${type_name(s, inner)} (its fields: ${field_names(next_fields)})")
+        }
+    }
+    (e, ty)
+}
+
+/// The call that writes value `x` of type `ty` into `h` for a hole in `ctx`.
+priv fn write_value(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    fns: Fns,
+    h: std.meta.Expr,
+    x: std.meta.Expr,
+    ty: std.meta.Ty,
+    ctx: web.TplCtx,
+    label: str,
+    src: str,
+    at: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let t: std.meta.Ty = unview(s, ty)
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => {
+            let f: std.meta.Def = match ctx {
+                web.TplCtx.Text => fns.text,
+                web.TplCtx.Attr { .. } => fns.attr_text,
+                web.TplCtx.UrlWhole { .. } => fns.attr_url,
+                web.TplCtx.UrlPart { .. } => fns.url_part,
+            }
+            quote { $f(mut $h, $x) }
+        },
+        std.meta.TyNode.Scalar { kind } => {
+            let f64: std.meta.Def = fns.u64
+            let fi: std.meta.Def = fns.i64
+            match kind {
+                std.meta.Scalar.U64 => quote { $f64(mut $h, $x) },
+                std.meta.Scalar.I64 => quote { $fi(mut $h, $x) },
+                _ => fail refuse(src, at, "`{$label}` is a number type templates do not write yet; use u64 or i64"),
+            }
+        },
+        std.meta.TyNode.Bool => fail refuse(src, at, "`{$label}` is a bool; test it with {#if $label} instead of writing it"),
+        std.meta.TyNode.Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            let in_text: bool = ctx is web.TplCtx.Text
+            if info.path == "web.SafeHtml" {
+                if !in_text { fail refuse(src, at, "`{$label}` is web.SafeHtml, which only goes in element text, not an attribute") }
+                let f: std.meta.Def = fns.safe
+                quote { $f(mut $h, $x) }
+            } else if std.meta.has_impl(s, t) {
+                if !in_text { fail refuse(src, at, "`{$label}` is a template (${info.path}), which only goes in element text, not an attribute") }
+                std.meta.trait_call(mut b, s.trait_def, "render", [std.meta.read_arg(x), std.meta.inout_arg(h)])
+            } else {
+                fail refuse(src, at, "`{$label}` is ${type_name(s, t)}, which a template cannot write: give it a str or number field, or derive web.Template on it")
+            }
+        },
+        _ => fail refuse(src, at, "`{$label}` is ${type_name(s, t)}, which a template cannot write"),
+    }
+}
+
+priv fn push_stmt(mut frames: Vec<Frame>, e: std.meta.Expr) {
+    let n: u64 = frames.len()
+    let top: Frame = std.mem.replace(mut frames[n - 1], new_frame(FrameKind.Root, e))
+    if top.in_else { top.else_stmts.push(e) } else { top.stmts.push(e) }
+    let _ = std.mem.replace(mut frames[n - 1], top)
+}
+
+priv fn new_frame(kind: FrameKind, unit: std.meta.Expr) -> Frame {
+    Frame { kind, stmts: [], else_stmts: [], in_else: false, cond: unit, seq: unit, elem: std.meta.Ty { id: 0 }, binder: "" }
+}
+
+priv fn block_of(mut b: std.meta.Builder, stmts: Vec<std.meta.Expr>) -> std.meta.Expr {
+    if stmts.len() == 0 { std.meta.unit(mut b) } else { std.meta.block_stmts(mut b, stmts) }
+}
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields: Vec<std.meta.Field> = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "`web.Template` can only be derived for a non-linear struct" },
+    }
+    let target: str = info.name.clone()
+    let hdr: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    let src: str = std.meta.attr_str(hdr, "src", "")?
+    if src.len() == 0 {
+        fail std.meta.Refused { field: "", reason: "`@derive(web.Template)` needs its template: write `@web.html(\"...\")` on $target" }
+    }
+    let ops: Vec<web.TplOp> = try {
+        web.scan_template(src)?
+    } catch {
+        web.TplError { at, reason } => fail refuse(src, at, reason),
+    }
+    let fns: Fns = Fns {
+        static_markup: std.meta.declared_use(s, "web.Html.static_markup")?,
+        text: std.meta.declared_use(s, "web.Html.text")?,
+        attr_text: std.meta.declared_use(s, "web.Html.attr_text")?,
+        attr_url: std.meta.declared_use(s, "web.Html.attr_url")?,
+        url_part: std.meta.declared_use(s, "web.Html.url_part")?,
+        u64: std.meta.declared_use(s, "web.Html.u64")?,
+        i64: std.meta.declared_use(s, "web.Html.i64")?,
+        safe: std.meta.declared_use(s, "web.Html.safe")?,
+    }
+    let b = std.meta.builder(s)
+    let v: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let h: std.meta.Expr = std.meta.param(mut b, 1u32)
+    let unit: std.meta.Expr = std.meta.unit(mut b)
+    let frames: Vec<Frame> = [new_frame(FrameKind.Root, unit)]
+    let bound: Vec<Bound> = []
+    for op in move ops {
+        match op {
+            web.TplOp.Static { text } => {
+                let sm: std.meta.Def = fns.static_markup
+                let lit: std.meta.Expr = std.meta.str_lit(mut b, text)
+                let e: std.meta.Expr = quote { $sm(mut $h, $lit) }
+                push_stmt(mut frames, e)
+            },
+            web.TplOp.Hole { path, ctx, at } => {
+                let (x, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
+                let label: str = std.text.join(path, ".")
+                let e: std.meta.Expr = write_value(mut b, s, fns, h, x, ty, ctx, label, src, at)?
+                push_stmt(mut frames, e)
+            },
+            web.TplOp.Each { path, binder, at } => {
+                let (seq, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
+                let t: std.meta.Ty = unview(s, ty)
+                let elem: std.meta.Ty = match std.meta.instance_item(s, t, "std.Vec") {
+                    Option.Some(e) => e,
+                    Option.None => match std.meta.ty_node(s, t) {
+                        std.meta.TyNode.Slice { elem } | std.meta.TyNode.Array { elem, .. } => elem,
+                        _ => fail refuse(src, at, "`{#each ${std.text.join(path, ".")}}` needs a Vec or slice, not ${type_name(s, t)}"),
+                    },
+                }
+                let f: Frame = new_frame(FrameKind.Each, unit)
+                frames.push(Frame { seq, elem, binder: binder.clone(), ..f })
+                bound.push(Bound { name: binder.clone(), ty: elem })
+            },
+            web.TplOp.EndEach => {
+                let f: Frame = frames.pop() ?? new_frame(FrameKind.Root, unit)
+                bound.truncate(bound.len() - 1)
+                let body: std.meta.Expr = block_of(mut b, f.stmts)
+                let pat: std.meta.Pat = std.meta.bind_pat(mut b, local_name(f.binder))
+                let each: std.meta.ForExpr = std.meta.ForExpr {
+                    ty: f.elem,
+                    source: std.meta.ForSource.Seq { access: std.meta.Convention.Read, seq: f.seq },
+                    else_body: Option.None,
+                    binder: pat,
+                    body,
+                }
+                let e: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.For { each })
+                push_stmt(mut frames, e)
+            },
+            web.TplOp.If { path, negate, at } => {
+                let (x, ty) = resolve(mut b, s, v, fields, target, bound, path, src, at)?
+                if !(std.meta.ty_node(s, unview(s, ty)) is std.meta.TyNode.Bool) {
+                    fail refuse(src, at, "`{#if ${std.text.join(path, ".")}}` needs a bool, not ${type_name(s, ty)}")
+                }
+                let cond: std.meta.Expr = if negate {
+                    std.meta.push_expr(mut b, std.meta.ExprNode.Unary { op: std.meta.UnOp.Not, operand: x })
+                } else { x }
+                let f: Frame = new_frame(FrameKind.If, unit)
+                frames.push(Frame { cond, ..f })
+            },
+            web.TplOp.Else => {
+                let n: u64 = frames.len()
+                let top: Frame = std.mem.replace(mut frames[n - 1], new_frame(FrameKind.Root, unit))
+                let _ = std.mem.replace(mut frames[n - 1], Frame { in_else: true, ..top })
+            },
+            web.TplOp.EndIf => {
+                let f: Frame = frames.pop() ?? new_frame(FrameKind.Root, unit)
+                let then_e: std.meta.Expr = block_of(mut b, f.stmts)
+                let else_e: std.meta.Expr = block_of(mut b, f.else_stmts)
+                let e: std.meta.Expr = std.meta.if_expr(mut b, f.cond, then_e, else_e)
+                push_stmt(mut frames, e)
+            },
+        }
+    }
+    let root: Frame = frames.pop() ?? new_frame(FrameKind.Root, unit)
+    let body: std.meta.Expr = block_of(mut b, root.stmts)
+    std.meta.emit_one(b, "render", std.meta.OverflowMode.Default, body)
+}
+
+@budget(max_steps: 5000000)
+pub fn web.derive_template(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

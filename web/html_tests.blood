@@ -1,0 +1,33 @@
+namespace web
+
+test "builder nests by trailing closure and escapes text" {
+    let tags: Vec<str> = ["a&b", "<c>"]
+    let h = web.Html.new()
+    h.article(class: "note") { h =>
+        h.h1 { h => h.text("Tom & \"Jerry\"") }
+        h.ul(.{}) { h =>
+            for t in tags {
+                h.li(class: "tag") { h => h.text(t) }
+            }
+        }
+    }
+    assert h.finish().into_str() == "<article class=\"note\"><h1>Tom &amp; &quot;Jerry&quot;</h1><ul><li class=\"tag\">a&amp;b</li><li class=\"tag\">&lt;c&gt;</li></ul></article>"
+}
+
+test "builder blocks script URLs and escapes attribute values" {
+    let h = web.Html.new()
+    h.a(href: "javascript:alert(1)", title: "x\" onclick=\"y") { h => h.text("go") }
+    h.a(href: "/notes?id=1") { h => h.text("ok") }
+    assert h.finish().into_str() == "<a href=\"about:invalid#blocked\" title=\"x&quot; onclick=&quot;y\">go</a><a href=\"/notes?id=1\">ok</a>"
+}
+
+test "safe URLs are relative or http, https, mailto" {
+    assert web.safe_url("/a") && web.safe_url("https://x") && web.safe_url("MAILTO:me@x") && web.safe_url("a/b:c")
+    assert !web.safe_url("javascript:x") && !web.safe_url(" JavaScript:x") && !web.safe_url("data:text/html,x")
+}
+
+test "URL parts are percent-encoded" {
+    let h = web.Html.new()
+    h.url_part("a b/c?&é")
+    assert h.finish().into_str() == "a%20b%2Fc%3F%26%C3%A9"
+}

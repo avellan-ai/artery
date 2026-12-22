@@ -1,0 +1,18 @@
+namespace web
+
+@derive(web.Template)
+@web.html("""
+    <article class="note"><h1>{title}</h1>{#each tags as t}<span class="tag">{t}</span>{/each}{#if draft}<em>draft</em>{/if}</article>
+    """)
+pub struct NotePage {
+    title: str
+    tags: Vec<str>
+    draft: bool
+}
+
+test "template renders the note page byte for byte" {
+    let page = NotePage { title: "Fish & <chips>", tags: ["a", "b\"c"], draft: true }
+    assert web.render(page).into_str() == "<article class=\"note\"><h1>Fish &amp; &lt;chips&gt;</h1><span class=\"tag\">a</span><span class=\"tag\">b&quot;c</span><em>draft</em></article>"
+    let quiet = NotePage { title: "T", tags: [], draft: false }
+    assert web.render(quiet).into_str() == "<article class=\"note\"><h1>T</h1></article>"
+}

@@ -1,0 +1,440 @@
+/// The template language `@web.html(...)` holds, scanned into a flat list of steps. The scan is
+/// plain code: `@derive(web.Template)` runs it at compile time, and the tests here run it too.
+///
+///     {path}                       a value: a field, a loop name, or `a.b` through struct fields
+///     {#each path as name} .. {/each}
+///     {#if path} .. {:else} .. {/if}     (`{#if !path}` negates; `path` is a bool)
+///     {{  }}                       literal braces
+///
+/// The scan follows the HTML as it goes, so each hole knows where it sits: in text, in a quoted
+/// attribute value, or in a URL attribute. Holes are refused where escaping cannot make them safe
+/// (tag and attribute names, unquoted values, event handlers, `style`), and inside `<script>`,
+/// `<style>` and comments braces are plain text. Elements must be closed in order, and a block
+/// must start and end in the same element and context.
+namespace web
+
+/// Where a hole sits, which decides how its value is escaped.
+pub enum web.TplCtx {
+    /// Element text: HTML-escaped.
+    Text
+    /// A quoted attribute value: HTML-escaped.
+    Attr { name: str }
+    /// The whole value of a URL attribute (`href="{url}"`): checked, then escaped.
+    UrlWhole { name: str }
+    /// Part of a URL whose scheme the template fixed (`href="/notes/{id}"`): percent-encoded.
+    UrlPart { name: str }
+}
+
+pub enum web.TplOp {
+    Static { text: str }
+    Hole { path: Vec<str>, ctx: web.TplCtx, at: u64 }
+    Each { path: Vec<str>, binder: str, at: u64 }
+    EndEach
+    If { path: Vec<str>, negate: bool, at: u64 }
+    Else
+    EndIf
+}
+
+/// Why a template was refused, at byte `at` of the template.
+pub struct web.TplError {
+    pub at: u64
+    pub reason: str
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Text
+    TagOpen
+    TagName
+    BeforeAttr
+    AttrName
+    AfterAttrName
+    BeforeValue
+    ValueDq
+    ValueSq
+    Unquoted
+    Comment
+    Decl
+    RawText
+}
+
+@derive(Copy, Eq)
+priv enum BlockKind { Each, If, Else }
+
+priv struct Block {
+    kind: BlockKind
+    mode: Mode
+    attr: str
+    depth: u64
+    at: u64
+}
+
+priv struct Scan {
+    mode: Mode
+    tag: str
+    tag_at: u64
+    closing: bool
+    self_closing: bool
+    attr: str
+    value: str
+    value_dyn: bool
+    raw_end: str
+    stack: Vec<str>
+    blocks: Vec<Block>
+    ops: Vec<web.TplOp>
+    text: str
+}
+
+priv fn tpl_err(at: u64, reason: str) -> web.TplError {
+    web.TplError { at, reason: reason.clone() }
+}
+
+/// `at` as `line L, col C` of `src` (1-based), for messages.
+pub fn web.tpl_where(src: str, at: u64) -> str {
+    let line: u64 = 1
+    let col: u64 = 1
+    let end: u64 = if at < src.len() { at } else { src.len() }
+    for i in 0..end {
+        if src.byte(i) == '\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    "line $line, col $col"
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_ident(c: u8) -> bool { is_alpha(c) || (c >= '0' && c <= '9') || c == '_' }
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+priv fn is_void(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" || tag == "hr"
+        || tag == "img" || tag == "input" || tag == "link" || tag == "meta" || tag == "source"
+        || tag == "track" || tag == "wbr"
+}
+
+priv fn is_url_attr(name: str) -> bool {
+    name == "href" || name == "src" || name == "action" || name == "formaction" || name == "poster"
+        || name == "cite" || name == "data"
+}
+
+/// Whether a URL value's static start already fixes where it goes: a relative path, query or
+/// fragment, or an http, https or mailto scheme.
+priv fn scheme_fixed(prefix: str) -> bool {
+    for i in 0..prefix.len() {
+        let c: u8 = prefix.byte(i)
+        if c == '/' || c == '?' || c == '#' { return true }
+        if c == ':' {
+            return std.bytes.eq_ignore_ascii_case(prefix, 0, i, "http")
+                || std.bytes.eq_ignore_ascii_case(prefix, 0, i, "https")
+                || std.bytes.eq_ignore_ascii_case(prefix, 0, i, "mailto")
+        }
+    }
+    false
+}
+
+priv fn starts_at(src: str, i: u64, lit: str) -> bool {
+    if i + lit.len() > src.len() { return false }
+    std.bytes.eq_ignore_ascii_case(src, i, i + lit.len(), lit)
+}
+
+priv fn flush(mut st: Scan) {
+    if st.text.len() > 0 {
+        st.ops.push(web.TplOp.Static { text: std.mem.take(mut st.text) })
+    }
+}
+
+/// Ends the tag being read at its `>`.
+priv fn end_tag(mut st: Scan, gt: u64) fails { web.TplError } {
+    let at: u64 = if st.closing { st.tag_at } else { gt }
+    st.tag = std.text.ascii_lower_str(st.tag)
+    if st.closing {
+        let tag: str = st.tag.clone()
+        let n: u64 = st.stack.len()
+        if n == 0 { fail tpl_err(at, "</$tag> closes no open element") }
+        if st.blocks.len() > 0 && n <= st.blocks[st.blocks.len() - 1].depth {
+            fail tpl_err(at, "</$tag> closes an element opened outside its {#each} or {#if} block")
+        }
+        let top: str = st.stack[n - 1].clone()
+        if top != tag { fail tpl_err(at, "</$tag> closes <$top>") }
+        st.stack.truncate(n - 1)
+        st.mode = Mode.Text
+        return
+    }
+    if st.tag == "script" || st.tag == "style" {
+        st.raw_end = "</".concat(st.tag)
+        st.stack.push(st.tag.clone())
+        st.mode = Mode.RawText
+        return
+    }
+    if !st.self_closing && !is_void(st.tag) { st.stack.push(st.tag.clone()) }
+    st.mode = Mode.Text
+}
+
+/// Reads the static bytes at `i` (never a `{` that opens a directive) and answers where the next
+/// step starts, adding what it read to the pending text.
+priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } {
+    let c: u8 = src.byte(i)
+    let next: u64 = i + 1
+    match st.mode {
+        Mode.Text => {
+            if c == '<' {
+                if starts_at(src, i, "<!--") {
+                    st.mode = Mode.Comment
+                    next = i + 4
+                } else if starts_at(src, i, "<!") {
+                    st.mode = Mode.Decl
+                } else {
+                    st.mode = Mode.TagOpen
+                }
+            }
+        }
+        Mode.TagOpen => {
+            if c == '/' {
+                st.closing = true
+            } else if is_alpha(c) {
+                st.tag = src[i..i + 1].clone()
+                st.mode = Mode.TagName
+            } else {
+                fail tpl_err(i, "`<` must start a tag; write `&lt;` for a literal one")
+            }
+        }
+        Mode.TagName => {
+            if is_space(c) { st.mode = Mode.BeforeAttr }
+            else if c == '>' { end_tag(mut st, i)? }
+            else if c == '/' { st.self_closing = true; st.mode = Mode.BeforeAttr }
+            else if is_ident(c) || c == '-' { st.tag.push(src[i..i + 1]) }
+            else { fail tpl_err(i, "unexpected character in tag name") }
+        }
+        Mode.BeforeAttr => {
+            if c == '>' { end_tag(mut st, i)? }
+            else if c == '/' { st.self_closing = true }
+            else if !is_space(c) {
+                if st.closing { fail tpl_err(i, "an end tag takes no attributes") }
+                st.attr = src[i..i + 1].clone()
+                st.mode = Mode.AttrName
+            }
+        }
+        Mode.AttrName => {
+            if c == '=' { st.attr = std.text.ascii_lower_str(st.attr); st.mode = Mode.BeforeValue }
+            else if is_space(c) { st.attr = std.text.ascii_lower_str(st.attr); st.mode = Mode.AfterAttrName }
+            else if c == '>' { end_tag(mut st, i)? }
+            else if c == '/' { st.self_closing = true; st.mode = Mode.BeforeAttr }
+            else { st.attr.push(src[i..i + 1]) }
+        }
+        Mode.AfterAttrName => {
+            if c == '=' { st.mode = Mode.BeforeValue }
+            else if c == '>' { end_tag(mut st, i)? }
+            else if !is_space(c) {
+                st.attr = src[i..i + 1].clone()
+                st.mode = Mode.AttrName
+            }
+        }
+        Mode.BeforeValue => {
+            st.value = ""
+            st.value_dyn = false
+            if c == '"' { st.mode = Mode.ValueDq }
+            else if c == '\'' { st.mode = Mode.ValueSq }
+            else if c == '>' { end_tag(mut st, i)? }
+            else if !is_space(c) { st.mode = Mode.Unquoted }
+        }
+        Mode.ValueDq => {
+            if c == '"' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..i + 1]) }
+        }
+        Mode.ValueSq => {
+            if c == '\'' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..i + 1]) }
+        }
+        Mode.Unquoted => {
+            if is_space(c) { st.mode = Mode.BeforeAttr }
+            else if c == '>' { end_tag(mut st, i)? }
+        }
+        Mode.Comment => {
+            if starts_at(src, i, "-->") { st.mode = Mode.Text; next = i + 3 }
+        }
+        Mode.Decl => {
+            if c == '>' { st.mode = Mode.Text }
+        }
+        Mode.RawText => {
+            if starts_at(src, i, st.raw_end) {
+                st.mode = Mode.TagName
+                st.closing = true
+                st.tag_at = i
+                st.tag = st.raw_end[2..].clone()
+                next = i + st.raw_end.len()
+            }
+        }
+    }
+    // a fresh tag starts with no flags
+    if st.mode == Mode.TagOpen && c == '<' { st.closing = false; st.self_closing = false; st.tag_at = i }
+    st.text.push(src[i..next])
+    next
+}
+
+/// `a.b.c` as its segments, or a refusal.
+priv fn parse_path(text: str, at: u64) -> Vec<str> fails { web.TplError } {
+    let t: str = text.trim()
+    if t.len() == 0 { fail tpl_err(at, "an empty hole `{}`") }
+    let segs: Vec<str> = t.split(".")
+    for s in segs {
+        if s.len() == 0 || !(is_alpha(s.byte(0)) || s.byte(0) == '_') {
+            fail tpl_err(at, "`{$t}` is not a field name or path")
+        }
+        for k in 0..s.len() {
+            if !is_ident(s.byte(k)) { fail tpl_err(at, "`{$t}` is not a field name or path") }
+        }
+    }
+    segs
+}
+
+priv fn mode_name(m: Mode) -> str {
+    match m {
+        Mode.Text => "text",
+        Mode.TagOpen | Mode.TagName => "a tag name",
+        Mode.BeforeAttr | Mode.AttrName | Mode.AfterAttrName => "an attribute name",
+        Mode.BeforeValue | Mode.Unquoted => "an unquoted attribute value",
+        Mode.ValueDq | Mode.ValueSq => "an attribute value",
+        Mode.Comment => "a comment",
+        Mode.Decl => "a declaration",
+        Mode.RawText => "a script or style element",
+    }
+}
+
+/// The context a hole at `at` gets, or why it may not sit there.
+priv fn hole_ctx(mut st: Scan, at: u64) -> web.TplCtx fails { web.TplError } {
+    match st.mode {
+        Mode.Text => web.TplCtx.Text,
+        Mode.ValueDq | Mode.ValueSq => {
+            let a: str = st.attr.clone()
+            if a.starts_with("on") { fail tpl_err(at, "a hole in event handler attribute `$a` would run as JavaScript") }
+            if a == "style" || a == "srcdoc" || a == "srcset" || a == "imagesrcset" {
+                fail tpl_err(at, "a hole in attribute `$a` is not allowed")
+            }
+            let ctx: web.TplCtx = if is_url_attr(a) {
+                if st.value.len() == 0 && !st.value_dyn {
+                    web.TplCtx.UrlWhole { name: a }
+                } else if scheme_fixed(st.value) {
+                    web.TplCtx.UrlPart { name: a }
+                } else {
+                    fail tpl_err(at, "a hole in URL attribute `$a` must be its whole value, or follow a fixed path or scheme (`/notes/{id}`)")
+                }
+            } else {
+                web.TplCtx.Attr { name: a }
+            }
+            st.value_dyn = true
+            ctx
+        }
+        Mode.BeforeValue | Mode.Unquoted => fail tpl_err(at, "quote an attribute value that holds a hole: `${st.attr}=\"{...}\"`"),
+        _ => fail tpl_err(at, "a hole cannot be ${mode_name(st.mode)}"),
+    }
+}
+
+/// Opens a block at `at`, checking it starts in text or a plain attribute value.
+priv fn open_block(mut st: Scan, kind: BlockKind, at: u64) fails { web.TplError } {
+    let ok: bool = st.mode == Mode.Text || ((st.mode == Mode.ValueDq || st.mode == Mode.ValueSq) && !is_url_attr(st.attr) && !st.attr.starts_with("on"))
+    if !ok { fail tpl_err(at, "a block cannot start in ${mode_name(st.mode)}") }
+    st.blocks.push(Block { kind, mode: st.mode, attr: st.attr.clone(), depth: st.stack.len(), at })
+}
+
+/// Checks the innermost block can end (or turn to `{:else}`) at `at`, and pops it.
+priv fn close_block(mut st: Scan, want: str, at: u64) -> Block fails { web.TplError } {
+    let n: u64 = st.blocks.len()
+    if n == 0 { fail tpl_err(at, "{$want} with no open block") }
+    let top: Block = st.blocks[n - 1].clone()
+    let kind_ok: bool = match top.kind {
+        BlockKind.Each => want == "/each",
+        BlockKind.If => want == "/if" || want == ":else",
+        BlockKind.Else => want == "/if",
+    }
+    if !kind_ok { fail tpl_err(at, "{$want} does not match the block opened at byte ${top.at}") }
+    if st.mode != top.mode || st.attr != top.attr {
+        fail tpl_err(at, "{$want} is in ${mode_name(st.mode)}, but its block started in ${mode_name(top.mode)}")
+    }
+    if st.stack.len() != top.depth {
+        let open: str = st.stack[st.stack.len() - 1].clone()
+        fail tpl_err(at, "{$want} leaves <$open> open inside the block")
+    }
+    st.blocks.truncate(n - 1)
+    top
+}
+
+/// Reads the directive whose `{` is at `i` and answers where the text after its `}` starts.
+priv fn directive(mut st: Scan, src: str, i: u64) -> u64 fails { web.TplError } {
+    let close: u64 = src.find_from("}", i) ?? src.len()
+    if close >= src.len() { fail tpl_err(i, "`{` is never closed; write `{{` for a literal brace") }
+    let body: str = src[i + 1..close].clone()
+    let t: str = body.trim()
+    flush(mut st)
+    if t.starts_with("#each ") {
+        let rest: str = t[6..].clone()
+        let k: u64 = rest.find(" as ") ?? rest.len()
+        if k >= rest.len() { fail tpl_err(i, "write `{#each items as item}`") }
+        let path: Vec<str> = parse_path(rest[0..k].clone(), i)?
+        let binder: str = rest[k + 4..].trim()
+        let bp: Vec<str> = parse_path(binder, i)?
+        if bp.len() != 1 { fail tpl_err(i, "`{#each ... as $binder}` needs a plain name") }
+        open_block(mut st, BlockKind.Each, i)?
+        st.ops.push(web.TplOp.Each { path, binder, at: i })
+    } else if t == "/each" {
+        let _ = close_block(mut st, "/each", i)?
+        st.ops.push(web.TplOp.EndEach)
+    } else if t.starts_with("#if ") {
+        let rest: str = t[4..].trim()
+        let negate: bool = rest.starts_with("!")
+        let p: str = if negate { rest[1..].clone() } else { rest.clone() }
+        let path: Vec<str> = parse_path(p, i)?
+        open_block(mut st, BlockKind.If, i)?
+        st.ops.push(web.TplOp.If { path, negate, at: i })
+    } else if t == ":else" {
+        let top: Block = close_block(mut st, ":else", i)?
+        st.blocks.push(Block { kind: BlockKind.Else, ..top })
+        st.ops.push(web.TplOp.Else)
+    } else if t == "/if" {
+        let _ = close_block(mut st, "/if", i)?
+        st.ops.push(web.TplOp.EndIf)
+    } else if t.starts_with("#") || t.starts_with("/") || t.starts_with(":") {
+        fail tpl_err(i, "unknown block `{$t}`; blocks are {#each}, {#if}, {:else}, {/each}, {/if}")
+    } else {
+        let path: Vec<str> = parse_path(t, i)?
+        let ctx: web.TplCtx = hole_ctx(mut st, i)?
+        st.ops.push(web.TplOp.Hole { path, ctx, at: i })
+    }
+    close + 1
+}
+
+/// `src` scanned into steps, or the first reason it is refused.
+pub fn web.scan_template(src: str) -> Vec<web.TplOp> fails { web.TplError } {
+    let st: Scan = Scan {
+        mode: Mode.Text, tag: "", tag_at: 0, closing: false, self_closing: false, attr: "", value: "",
+        value_dyn: false, raw_end: "", stack: [], blocks: [], ops: [], text: "",
+    }
+    let n: u64 = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        let literal: bool = st.mode == Mode.Comment || st.mode == Mode.RawText || st.mode == Mode.Decl
+        if c == '{' && !literal {
+            if i + 1 < n && src.byte(i + 1) == '{' {
+                st.text.push("{")
+                if st.mode == Mode.ValueDq || st.mode == Mode.ValueSq { st.value.push("{") }
+                i += 2
+            } else {
+                i = directive(mut st, src, i)?
+            }
+        } else if c == '}' && !literal && i + 1 < n && src.byte(i + 1) == '}' {
+            st.text.push("}")
+            if st.mode == Mode.ValueDq || st.mode == Mode.ValueSq { st.value.push("}") }
+            i += 2
+        } else {
+            i = step(mut st, src, i)?
+        }
+    }
+    if st.blocks.len() > 0 {
+        let b: Block = st.blocks[st.blocks.len() - 1].clone()
+        let what: str = if b.kind == BlockKind.Each { "{#each}" } else { "{#if}" }
+        fail tpl_err(b.at, "$what is never closed")
+    }
+    if st.mode != Mode.Text { fail tpl_err(n, "the template ends inside ${mode_name(st.mode)}") }
+    if st.stack.len() > 0 {
+        let open: str = st.stack[st.stack.len() - 1].clone()
+        fail tpl_err(n, "<$open> is never closed")
+    }
+    flush(mut st)
+    st.ops
+}

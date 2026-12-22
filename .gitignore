@@ -1,0 +1,6 @@
+.blood/
+node_modules/
+build/
+*.wasm
+.wrangler/
+.mf/

@@ -1,0 +1,112 @@
+/// What a `@derive(web.Routes)` dispatcher calls at run time: matching, typed path parameters,
+/// 404 and 405, and turning an operation's result or failure into a `web.Response`. Plain
+/// functions, so the generated code stays small and everything here is tested directly.
+namespace web
+
+/// Whether `req` is for `method` (HEAD also matches GET) and its path matches `pattern`.
+pub fn web.route_hit(req: web.Request, method: str, pattern: str) -> bool {
+    let m_ok: bool = req.method == method || (method == "GET" && req.method == "HEAD")
+    m_ok && web.match_path(pattern, req.path()) is .Some(_)
+}
+
+/// The path parameters of `req` under `pattern` (empty when it does not match).
+pub fn web.route_params(req: web.Request, pattern: str) -> web.Params {
+    web.match_path(pattern, req.path()) ?? web.Params { items: [] }
+}
+
+priv fn opt_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.byte(0) < '0' || s.byte(0) > '9' { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Whether `{name}` holds a whole decimal `u64`.
+pub fn web.Params.is_u64(p: web.Params, name: str) -> bool {
+    opt_u64(p.get(name)) is .Some(_)
+}
+
+/// `{name}` as a `u64` (0 when it is not one: the dispatcher checks `is_u64` first).
+pub fn web.Params.u64(p: web.Params, name: str) -> u64 {
+    opt_u64(p.get(name)) ?? 0
+}
+
+/// Whether `{name}` holds a whole decimal `i64` (an optional leading `-`).
+pub fn web.Params.is_i64(p: web.Params, name: str) -> bool {
+    parse_i64(p.get(name)) is .Some(_)
+}
+
+/// `{name}` as an `i64` (0 when it is not one).
+pub fn web.Params.i64(p: web.Params, name: str) -> i64 {
+    parse_i64(p.get(name)) ?? 0
+}
+
+priv fn parse_i64(s: str) -> Option<i64> {
+    if s.starts_with("-") {
+        let mag: u64 = opt_u64(s[1..].clone())?
+        if mag > 9223372036854775808 { return .None }
+        if mag == 9223372036854775808 { return .Some(-9223372036854775807 - 1) }
+        return .Some(0 - mag.to_i64())
+    }
+    let v: u64 = opt_u64(s)?
+    if v > 9223372036854775807 { return .None }
+    .Some(v.to_i64())
+}
+
+/// The answer when no route took `req`. `table` is the service's routes, one `METHOD /pattern`
+/// per line. A path some route has, under another method, is a 405 with `Allow`; a path a route
+/// for this method has but whose typed parameter did not parse (`/notes/abc` for `{id: u64}`),
+/// or no route at all, is a 404.
+pub fn web.unmatched(req: web.Request, table: str) -> web.Response {
+    let path: str = req.path()
+    let allow: Vec<str> = []
+    let method: str = if req.method == "HEAD" { "GET" } else { req.method.clone() }
+    for line in table.split("\n") {
+        let sp: u64 = line.find(" ") ?? line.len()
+        if sp >= line.len() { continue }
+        let m: str = line[0..sp].clone()
+        let pattern: str = line[sp + 1..].clone()
+        if web.match_path(pattern, path) is .Some(_) {
+            if m == method { return web.Response.not_found() }
+            if !allow.contains(m) { allow.push(m.clone()) }
+            if m == "GET" && !allow.contains("HEAD") { allow.push("HEAD") }
+        }
+    }
+    if allow.len() == 0 { return web.Response.not_found() }
+    let res: web.Response = web.Response.text(405, "Method Not Allowed\n")
+    res.headers.set("allow", std.text.join(allow, ", "))
+    res
+}
+
+/// A failure an operation may declare (`fails { E }`) and the response it becomes.
+pub trait web.Fail {
+    fn response(e: Self) -> web.Response
+}
+
+/// A binding that failed is a 500. The reason is kept for the Worker's log, not shown.
+impl web.Fail for web.BindingError {
+    fn response(e: Self) -> web.Response {
+        web.Response.server_error("binding ${e.binding}: ${e.reason}")
+    }
+}
+
+/// `e` as its response (what the dispatcher writes in a `catch`).
+pub fn web.fail_response<E: web.Fail>(e: E) -> web.Response {
+    web.Fail.response(e)
+}
+
+/// An operation's `web.SafeHtml` result: a 200 HTML page.
+pub fn web.reply_html(move page: web.SafeHtml) -> web.Response {
+    web.Response.html(200, page)
+}
+
+/// An operation's `str` result: 200 plain text.
+pub fn web.reply_text(s: str) -> web.Response {
+    web.Response.text(200, s)
+}
+
+/// An operation's template result: rendered as a 200 HTML page.
+pub fn web.reply_template<T: web.Template>(v: T) -> web.Response {
+    web.Response.html(200, web.render(v))
+}

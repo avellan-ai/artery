@@ -123,7 +123,8 @@ pub fn web.Params.get(p: web.Params, name: str) -> str {
 }
 
 /// `r`'s parameters when its method is `method` (HEAD also matches GET) and its path matches
-/// `pattern`: literal segments, `{name}` for one segment, and a final `*` for the rest.
+/// `pattern`: literal segments, `{name}` for one segment, and a final `{*name}` (or `*`) for the
+/// rest.
 pub fn web.Request.route(r: web.Request, method: str, pattern: str) -> Option<web.Params> {
     let m_ok: bool = r.method == method || (method == "GET" && r.method == "HEAD")
     if !m_ok { return .None }
@@ -138,9 +139,10 @@ pub fn web.match_path(pattern: str, path: str) -> Option<web.Params> {
     let n: u64 = pat.len()
     for i in 0..n {
         let seg: str = pat[i].clone()
-        if seg == "*" && i + 1 == n {
+        let rest_name: str = if seg == "*" { "*" } else if seg.len() > 3 && seg.starts_with("{*") && seg.ends_with("}") { seg[2..seg.len() - 1].clone() } else { "" }
+        if rest_name.len() > 0 && i + 1 == n {
             let rest: Vec<str> = got.slice(if i < got.len() { i } else { got.len() }, got.len())
-            items.push(("*", web.url_decode(std.text.join(rest, "/"), false)))
+            items.push((rest_name, web.url_decode(std.text.join(rest, "/"), false)))
             return .Some(web.Params { items })
         }
         if i >= got.len() { return .None }
@@ -189,6 +191,15 @@ pub struct web.Response {
     pub status: u16 = 200
     pub headers: web.Headers = web.Headers.new()
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A line for the Worker's log (the host writes it with `console.error`), never sent.
+    pub log: str = ""
+}
+
+/// A 500 whose `reason` goes to the Worker's log, not to the client.
+pub fn web.Response.server_error(reason: str) -> web.Response {
+    let res: web.Response = web.Response.text(500, "Internal Server Error\n")
+    res.log = reason.clone()
+    res
 }
 
 /// An HTML page.

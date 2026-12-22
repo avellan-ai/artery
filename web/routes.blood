@@ -1,0 +1,388 @@
+/// Routing as a service: each operation is a route, its parameters come from the path, and
+/// the derive writes the dispatcher.
+///
+///     @derive(web.Routes)
+///     pub service notes.App {
+///         @web.get("/")
+///         fn home() -> web.Response fails { web.BindingError }
+///         @web.get("/notes/{id}")
+///         fn note(id: u64) -> NotePage fails { web.BindingError }
+///         @web.post("/notes")
+///         fn add(req: web.Request) -> web.Response fails { web.BindingError }
+///     }
+///
+///     pub layer notes.App.Live: notes.App needs { web.Kv } { .. }
+///
+/// It writes `fn notes.App.handle(req: web.Request) -> web.Response needs { notes.App }`, which
+/// tries the routes in order: method (HEAD runs GET routes), then path, then typed parameters
+/// (`/notes/abc` does not match `{id}` as a `u64`). No match is a 404, or a 405 with `Allow`
+/// when the path is there under other methods.
+///
+/// An operation's parameters are, by type: `str`, `u64` or `i64`, the path segment of the same
+/// name; `web.Request`, the request. Every `{name}` in the path must be a parameter. It returns a
+/// `web.Response`, a `web.SafeHtml` or a template (a 200 HTML page), or a `str` (200 text), and
+/// may declare one failure type that implements `web.Fail`, whose `response` answers instead.
+namespace web
+
+/// What a route attribute holds: its path pattern, `"/notes/{id}"`.
+pub struct web.RouteAttrs {
+    pub path: str = ""
+}
+
+/// `@web.get("/path")` on an operation of a `@derive(web.Routes)` service.
+pub trait get {}
+/// `@web.post("/path")`.
+pub trait post {}
+/// `@web.put("/path")`.
+pub trait put {}
+/// `@web.patch("/path")`.
+pub trait patch {}
+/// `@web.delete("/path")`.
+pub trait delete {}
+
+/// A service whose operations are routes; see the namespace doc above.
+@deriver(
+    web.derive_routes,
+    outputs: ["fn {T}.handle"],
+    uses: [
+        web.get, web.post, web.put, web.patch, web.delete,
+        web.Request, web.Response, web.SafeHtml, web.Params,
+        web.route_hit, web.route_params, web.unmatched,
+        web.Params.get, web.Params.is_u64, web.Params.u64, web.Params.is_i64, web.Params.i64,
+        web.fail_response, web.reply_html, web.reply_text, web.reply_template,
+    ],
+)
+pub trait Routes {}
+
+@derive(Copy, Eq)
+priv enum ArgKind { Req, Str, U64, I64 }
+
+priv struct RouteArg {
+    name: str
+    kind: ArgKind
+    convention: std.meta.Convention
+}
+
+priv struct RoutePlan {
+    op: str
+    method: str
+    pattern: str
+    args: Vec<RouteArg>
+    ret: std.meta.Ty
+    fails: Vec<std.meta.Def>
+}
+
+priv struct RUses {
+    methods: Vec<(std.meta.Def, str)>
+    request: std.meta.Def
+    response: std.meta.Def
+    safe_html: std.meta.Def
+    params: std.meta.Def
+    route_hit: std.meta.Def
+    route_params: std.meta.Def
+    unmatched: std.meta.Def
+    p_get: std.meta.Def
+    p_is_u64: std.meta.Def
+    p_u64: std.meta.Def
+    p_is_i64: std.meta.Def
+    p_i64: std.meta.Def
+    fail_response: std.meta.Def
+    reply_html: std.meta.Def
+    reply_text: std.meta.Def
+    reply_template: std.meta.Def
+}
+
+priv fn rrefuse(op: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: op.clone(), reason: reason.clone() }
+}
+
+priv fn load_uses(s: std.meta.Schema) -> RUses fails { std.meta.Refused } {
+    RUses {
+        methods: [
+            (std.meta.declared_use(s, "web.get")?, "GET"),
+            (std.meta.declared_use(s, "web.post")?, "POST"),
+            (std.meta.declared_use(s, "web.put")?, "PUT"),
+            (std.meta.declared_use(s, "web.patch")?, "PATCH"),
+            (std.meta.declared_use(s, "web.delete")?, "DELETE"),
+        ],
+        request: std.meta.declared_use(s, "web.Request")?,
+        response: std.meta.declared_use(s, "web.Response")?,
+        safe_html: std.meta.declared_use(s, "web.SafeHtml")?,
+        params: std.meta.declared_use(s, "web.Params")?,
+        route_hit: std.meta.declared_use(s, "web.route_hit")?,
+        route_params: std.meta.declared_use(s, "web.route_params")?,
+        unmatched: std.meta.declared_use(s, "web.unmatched")?,
+        p_get: std.meta.declared_use(s, "web.Params.get")?,
+        p_is_u64: std.meta.declared_use(s, "web.Params.is_u64")?,
+        p_u64: std.meta.declared_use(s, "web.Params.u64")?,
+        p_is_i64: std.meta.declared_use(s, "web.Params.is_i64")?,
+        p_i64: std.meta.declared_use(s, "web.Params.i64")?,
+        fail_response: std.meta.declared_use(s, "web.fail_response")?,
+        reply_html: std.meta.declared_use(s, "web.reply_html")?,
+        reply_text: std.meta.declared_use(s, "web.reply_text")?,
+        reply_template: std.meta.declared_use(s, "web.reply_template")?,
+    }
+}
+
+priv fn named_path(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    let t: std.meta.Ty = match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.View { elem } => elem,
+        _ => ty,
+    }
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def, .. } => std.meta.def_info(s, def).path,
+        _ => "",
+    }
+}
+
+priv fn arg_kind(s: std.meta.Schema, ty: std.meta.Ty) -> Option<ArgKind> {
+    let t: std.meta.Ty = match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.View { elem } => elem,
+        _ => ty,
+    }
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => .Some(ArgKind.Str),
+        std.meta.TyNode.Scalar { kind } => match kind {
+            std.meta.Scalar.U64 => .Some(ArgKind.U64),
+            std.meta.Scalar.I64 => .Some(ArgKind.I64),
+            _ => .None,
+        },
+        std.meta.TyNode.Named { def, .. } => if std.meta.def_info(s, def).path == "web.Request" { .Some(ArgKind.Req) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The route attribute's path: its one string argument, written `@web.get("/x")` or
+/// `@web.get(path: "/x")`.
+priv fn attr_path(op: str, args: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let found: Option<str> = .None
+    for a in args {
+        match a.value {
+            std.meta.AttrValue.Str { value } => {
+                if found is .Some(_) { fail rrefuse(op, "`$op`'s route attribute takes one path string") }
+                found = .Some(value.clone())
+            },
+            _ => fail rrefuse(op, "`$op`'s route attribute takes a path string, like @web.get(\"/notes/{id}\")"),
+        }
+    }
+    match found {
+        .Some(p) => p,
+        .None => fail rrefuse(op, "`$op`'s route attribute needs its path, like @web.get(\"/notes/{id}\")"),
+    }
+}
+
+priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan fails { std.meta.Refused } {
+    let name: str = op.sig.name.clone()
+    if name == "handle" { fail rrefuse(name, "an operation named `handle` would collide with the generated dispatcher") }
+    let method: str = ""
+    let pattern: str = ""
+    for a in op.attrs {
+        for m in u.methods {
+            if a.by.id == m.0.id {
+                if method.len() > 0 { fail rrefuse(name, "`$name` has two route attributes; give it one") }
+                method = m.1.clone()
+                pattern = attr_path(name, a.args)?
+            }
+        }
+    }
+    if method.len() == 0 {
+        fail rrefuse(name, "`$name` needs a route attribute: @web.get(\"/path\"), @web.post, @web.put, @web.patch or @web.delete")
+    }
+    let caps: Vec<str> = try {
+        web.route_captures(pattern)?
+    } catch {
+        web.RouteError { reason } => fail rrefuse(name, "`$name`'s path \"$pattern\": $reason"),
+    }
+    let args: Vec<RouteArg> = []
+    for p in op.sig.params {
+        let kind: ArgKind = match arg_kind(s, p.ty) {
+            .Some(k) => k,
+            .None => fail rrefuse(name, "`$name`'s parameter `${p.name}` is a type routes cannot fill: use str, u64 or i64 for a path segment, or web.Request"),
+        }
+        if kind != ArgKind.Req && !caps.contains(p.name) {
+            fail rrefuse(name, "`$name`'s parameter `${p.name}` is not in its path \"$pattern\" (write {${p.name}} in the path, or take web.Request)")
+        }
+        args.push(RouteArg { name: p.name.clone(), kind, convention: p.convention })
+    }
+    for c in caps {
+        let used: bool = false
+        for a in args { if a.name == c { used = true } }
+        if !used { fail rrefuse(name, "`$name`'s path \"$pattern\" has {$c}, but `$name` has no parameter `$c`") }
+    }
+    if op.sig.fails.len() > 1 {
+        fail rrefuse(name, "`$name` declares ${op.sig.fails.len()} failure types; a route may declare one (that implements web.Fail)")
+    }
+    let rp: str = named_path(s, op.sig.return_type)
+    let rnode = std.meta.ty_node(s, op.sig.return_type)
+    let ok_ret: bool = rp.len() > 0 || (rnode is std.meta.TyNode.Str) || (rnode is std.meta.TyNode.Text { .. })
+    if !ok_ret {
+        fail rrefuse(name, "`$name` returns a type routes cannot answer with: return web.Response, web.SafeHtml, a template or str")
+    }
+    RoutePlan { op: name, method, pattern, args, ret: op.sig.return_type, fails: op.sig.fails.clone() }
+}
+
+priv fn lit(mut b: std.meta.Builder, v: str) -> std.meta.Expr {
+    std.meta.str_lit(mut b, v)
+}
+
+priv fn call(mut b: std.meta.Builder, f: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: f, type_args, has_member: false, member: "", args })
+}
+
+priv fn arg_of(convention: std.meta.Convention, e: std.meta.Expr) -> std.meta.CallArg {
+    if std.meta.is_inout(convention) { std.meta.inout_arg(e) }
+    else if std.meta.is_read(convention) { std.meta.read_arg(e) }
+    else { std.meta.CallArg { convention: std.meta.Convention.Move, value: e } }
+}
+
+/// `if route_hit(req, M, P) { let p = route_params(req, P); if <guards> { return <answer> } }`
+priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target: std.meta.Def, params_ty: std.meta.Ty, rp: RoutePlan) -> std.meta.Expr {
+    let req: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let m: std.meta.Expr = lit(mut b, rp.method)
+    let pat: std.meta.Expr = lit(mut b, rp.pattern)
+    let hit: std.meta.Expr = call(mut b, u.route_hit, [], [std.meta.read_arg(req), std.meta.read_arg(m), std.meta.read_arg(pat)])
+    let pat2: std.meta.Expr = lit(mut b, rp.pattern)
+    let params: std.meta.Expr = call(mut b, u.route_params, [], [std.meta.read_arg(req), std.meta.read_arg(pat2)])
+
+    let guards: Vec<std.meta.Expr> = []
+    let call_args: Vec<std.meta.CallArg> = []
+    for a in rp.args {
+        if a.kind == ArgKind.Req {
+            call_args.push(arg_of(a.convention, req))
+            continue
+        }
+        let p: std.meta.Expr = std.meta.local(mut b, "route_p")
+        let key: std.meta.Expr = lit(mut b, a.name)
+        let getter: std.meta.Def = match a.kind {
+            ArgKind.U64 => u.p_u64,
+            ArgKind.I64 => u.p_i64,
+            _ => u.p_get,
+        }
+        if a.kind == ArgKind.U64 || a.kind == ArgKind.I64 {
+            let checker: std.meta.Def = if a.kind == ArgKind.U64 { u.p_is_u64 } else { u.p_is_i64 }
+            let p2: std.meta.Expr = std.meta.local(mut b, "route_p")
+            let key2: std.meta.Expr = lit(mut b, a.name)
+            guards.push(call(mut b, checker, [], [std.meta.read_arg(p2), std.meta.read_arg(key2)]))
+        }
+        let v: std.meta.Expr = call(mut b, getter, [], [std.meta.read_arg(p), std.meta.read_arg(key)])
+        call_args.push(arg_of(a.convention, v))
+    }
+    let op_call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: target, type_args: [], has_member: true, member: rp.op.clone(), args: call_args,
+    })
+    // The op's result as a response.
+    let rpath: str = named_path(s, rp.ret)
+    let raw: std.meta.Expr = if rp.fails.len() > 0 { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: op_call }) } else { op_call }
+    let answer: std.meta.Expr = if rpath == "web.Response" {
+        raw
+    } else if rpath == "web.SafeHtml" {
+        call(mut b, u.reply_html, [], [std.meta.CallArg { convention: std.meta.Convention.Move, value: raw }])
+    } else if rpath.len() == 0 {
+        call(mut b, u.reply_text, [], [std.meta.read_arg(raw)])
+    } else {
+        call(mut b, u.reply_template, [rp.ret], [std.meta.read_arg(raw)])
+    }
+    let guarded_answer: std.meta.Expr = if rp.fails.len() > 0 {
+        let ety: std.meta.Ty = std.meta.named_ty(mut b, rp.fails[0])
+        let bind: std.meta.Pat = std.meta.bind_pat(mut b, "route_err")
+        let ev: std.meta.Expr = std.meta.local(mut b, "route_err")
+        let resp: std.meta.Expr = call(mut b, u.fail_response, [ety], [std.meta.read_arg(ev)])
+        let arm: std.meta.MatchArm = std.meta.arm(mut b, bind, resp)
+        std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: answer, arms: [arm], pass_on: false })
+    } else { answer }
+    let ret: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: guarded_answer })
+    let unit: std.meta.Expr = std.meta.unit(mut b)
+    let inner: std.meta.Expr = if guards.len() == 0 { ret } else {
+        let cond: std.meta.Expr = guards[0]
+        for i in 1..guards.len() { cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, guards[i]) }
+        std.meta.if_expr(mut b, cond, ret, unit)
+    }
+    let body: std.meta.Expr = std.meta.let_expr(mut b, "route_p", params_ty, params, inner)
+    std.meta.if_expr(mut b, hit, body, unit)
+}
+
+priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail rrefuse("", "`web.Routes` can only be derived for a service")
+    }
+    if ops.len() == 0 { fail rrefuse("", "`@derive(web.Routes)` on `${info.name}` needs at least one operation") }
+    let u: RUses = load_uses(s)?
+    let plans: Vec<RoutePlan> = []
+    for op in ops { plans.push(plan_op(s, u, op)?) }
+    let b = std.meta.builder(s)
+    let req_ty: std.meta.Ty = std.meta.named_ty(mut b, u.request)
+    let resp_ty: std.meta.Ty = std.meta.named_ty(mut b, u.response)
+    let params_ty: std.meta.Ty = std.meta.named_ty(mut b, u.params)
+    let target_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
+    let stmts: Vec<std.meta.Expr> = []
+    let table: Vec<str> = []
+    for rp in plans {
+        table.push("${rp.method} ${rp.pattern}")
+        stmts.push(emit_route(mut b, s, u, s.target, params_ty, rp))
+    }
+    let req: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let tbl: std.meta.Expr = lit(mut b, std.text.join(table, "\n"))
+    let tail: std.meta.Expr = call(mut b, u.unmatched, [], [std.meta.read_arg(req), std.meta.read_arg(tbl)])
+    let body: std.meta.Expr = std.meta.block_tail(mut b, stmts, tail)
+    let handle = std.meta.Item.Fn {
+        name: "${info.name}.handle",
+        params: [std.meta.ParamSig { name: "req", ty: req_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None }],
+        return_type: resp_ty,
+        needs: [target_ty],
+        overflow: std.meta.OverflowMode.Default,
+        body,
+    }
+    std.meta.items(b, [handle])
+}
+
+@budget(max_steps: 5000000)
+pub fn web.derive_routes(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_routes(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// Why a route's path pattern is refused.
+pub struct web.RouteError {
+    pub reason: str
+}
+
+/// The parameter names in `pattern`, in order, checking its shape: it starts with `/`, each
+/// `{name}` is a whole segment with an identifier name used once, and `{*name}` (the rest of
+/// the path) comes last.
+pub fn web.route_captures(pattern: str) -> Vec<str> fails { web.RouteError } {
+    if !pattern.starts_with("/") { fail web.RouteError { reason: "a path starts with /" } }
+    let segs: Vec<str> = pattern.split("/")
+    let out: Vec<str> = []
+    for i in 1..segs.len() {
+        let seg: str = segs[i].clone()
+        if seg == "*" {
+            if i + 1 != segs.len() { fail web.RouteError { reason: "* goes last" } }
+            continue
+        }
+        if !seg.contains("{") && !seg.contains("}") { continue }
+        if !(seg.starts_with("{") && seg.ends_with("}")) || seg.len() < 3 {
+            fail web.RouteError { reason: "a parameter is a whole segment, like /notes/{id}" }
+        }
+        let rest: bool = seg.starts_with("{*")
+        let name: str = if rest { seg[2..seg.len() - 1].clone() } else { seg[1..seg.len() - 1].clone() }
+        if rest && i + 1 != segs.len() { fail web.RouteError { reason: "{*$name} (the rest of the path) goes last" } }
+        if !is_param_name(name) { fail web.RouteError { reason: "`$name` is not a parameter name" } }
+        if out.contains(name) { fail web.RouteError { reason: "{$name} appears twice" } }
+        out.push(name)
+    }
+    out
+}
+
+priv fn is_param_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let alpha: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !(alpha || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    true
+}

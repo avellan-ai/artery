@@ -1,0 +1,10 @@
+/// expect: {#if} is never closed
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    {#if draft}<p>draft</p>
+    """)
+pub struct BadBlock {
+    draft: bool
+}

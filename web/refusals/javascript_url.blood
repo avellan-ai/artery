@@ -1,0 +1,10 @@
+/// expect: a hole in URL attribute `href` must be its whole value, or follow a fixed path or scheme
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    <a href="javascript:{code}">x</a>
+    """)
+pub struct BadUrl {
+    code: str
+}

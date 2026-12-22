@@ -1,0 +1,10 @@
+/// expect: line 1, col 13: </section> closes <div>
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    <div>{title}</section>
+    """)
+pub struct BadNesting {
+    title: str
+}

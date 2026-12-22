@@ -1,0 +1,10 @@
+/// expect: a hole in event handler attribute `onclick` would run as JavaScript
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    <button onclick="{action}">go</button>
+    """)
+pub struct BadEvent {
+    action: str
+}

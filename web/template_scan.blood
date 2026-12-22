@@ -343,7 +343,7 @@ priv fn close_block(mut st: Scan, want: str, at: u64) -> Block fails { web.TplEr
         BlockKind.Else => want == "/if",
     }
     if !kind_ok { fail tpl_err(at, "{$want} does not match the block opened at byte ${top.at}") }
-    if st.mode != top.mode || st.attr != top.attr {
+    if st.mode != top.mode || (st.mode != Mode.Text && st.attr != top.attr) {
         fail tpl_err(at, "{$want} is in ${mode_name(st.mode)}, but its block started in ${mode_name(top.mode)}")
     }
     if st.stack.len() != top.depth {

@@ -1,0 +1,10 @@
+/// expect: `{draft}` is a bool; test it with {#if draft} instead of writing it
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    <p>{draft}</p>
+    """)
+pub struct BadBool {
+    draft: bool
+}

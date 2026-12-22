@@ -67,3 +67,7 @@ test "scan refuses unbalanced markup and blocks" {
     assert scan_error("<p>{#for x}</p>") == "line 1, col 4: unknown block `{#for x}`; blocks are {#each}, {#if}, {:else}, {/each}, {/if}"
     assert scan_error("<img src=\"{u}\"><br/><p>ok</p>") == "ok"
 }
+
+test "scan compares block attributes only inside values" {
+    assert scan_error("<p class=\"x\" title=\"y\">{#each a as b}<i title=\"z\">q</i>{/each}</p>") == "ok"
+}

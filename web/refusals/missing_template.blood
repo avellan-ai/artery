@@ -1,0 +1,7 @@
+/// expect: `@derive(web.Template)` needs its template: write `@web.html("...")` on NoTemplate
+namespace web.refusals
+
+@derive(web.Template)
+pub struct NoTemplate {
+    title: str
+}

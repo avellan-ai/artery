@@ -1,0 +1,14 @@
+/// expect: `{owner}` is web.refusals.Person, which a template cannot write: give it a str or number field, or derive web.Template on it
+namespace web.refusals
+
+pub struct Person {
+    name: str
+}
+
+@derive(web.Template)
+@web.html("""
+    <p>{owner}</p>
+    """)
+pub struct BadType {
+    owner: Person
+}

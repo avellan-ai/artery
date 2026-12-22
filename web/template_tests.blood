@@ -16,3 +16,61 @@ test "template renders the note page byte for byte" {
     let quiet = NotePage { title: "T", tags: [], draft: false }
     assert web.render(quiet).into_str() == "<article class=\"note\"><h1>T</h1></article>"
 }
+
+pub struct Author {
+    name: str
+    site: str
+}
+
+pub struct Tag {
+    slug: str
+    label: str
+}
+
+@derive(web.Template)
+@web.html(r#"<a class="tag" href="/tags/{slug}">{label}</a>"#)
+pub struct TagLink {
+    slug: str
+    label: str
+}
+
+@derive(web.Template)
+@web.html("""
+    <header><a href="{home}">{brand}</a></header>
+    """)
+pub struct Header {
+    home: str
+    brand: str
+}
+
+@derive(web.Template)
+@web.html("""
+    {header}<main><p class="by {#if staff}staff{:else}guest{/if}">by <a href="{author.site}">{author.name}</a>, {views} views ({delta})</p>{#each tags as t}<a href="/tags/{t.slug}?from={author.name}" title="{t.label}">{t.label}</a>{/each}{#each links as l}{l}{/each}{#if !published}<p>unpublished</p>{/if}{body}</main>
+    """)
+pub struct FullPage {
+    header: Header
+    author: Author
+    staff: bool
+    views: u64
+    delta: i64
+    tags: Vec<Tag>
+    links: Vec<TagLink>
+    published: bool
+    body: web.SafeHtml
+}
+
+test "template handles attributes, URLs, paths, numbers and nested templates" {
+    let page = FullPage {
+        header: Header { home: "javascript:alert(1)", brand: "Notes" },
+        author: Author { name: "Ann & Bo", site: "https://ann.example/?a=1&b=2" },
+        staff: false,
+        views: 42,
+        delta: -3,
+        tags: [Tag { slug: "a b", label: "A\"B" }],
+        links: [TagLink { slug: "x/y", label: "<x>" }],
+        published: false,
+        body: web.SafeHtml.trusted("<p>trusted <b>markup</b></p>"),
+    }
+    let want: str = "<header><a href=\"about:invalid#blocked\">Notes</a></header><main><p class=\"by guest\">by <a href=\"https://ann.example/?a=1&amp;b=2\">Ann &amp; Bo</a>, 42 views (-3)</p><a href=\"/tags/a%20b?from=Ann%20%26%20Bo\" title=\"A&quot;B\">A&quot;B</a><a class=\"tag\" href=\"/tags/x%2Fy\">&lt;x&gt;</a><p>unpublished</p><p>trusted <b>markup</b></p></main>"
+    assert web.render(page).into_str() == want
+}

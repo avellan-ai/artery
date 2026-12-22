@@ -1,4 +1,5 @@
 /// `web`: HTML building, compile-time templates, and (later) the Worker-facing types.
 Package {
     name: "web"
+    unloaded: ["web/refusals/*.blood"]
 }

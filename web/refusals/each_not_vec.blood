@@ -1,0 +1,10 @@
+/// expect: `{#each title}` needs a Vec or slice, not str
+namespace web.refusals
+
+@derive(web.Template)
+@web.html("""
+    <ul>{#each title as t}<li>{t}</li>{/each}</ul>
+    """)
+pub struct BadEach {
+    title: str
+}

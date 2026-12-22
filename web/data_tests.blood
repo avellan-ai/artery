@@ -1,0 +1,71 @@
+namespace web
+
+test "d1 fake: answers and log" {
+    provide { web.D1.Fake } {
+        web.D1Control.answer("SELECT id, title FROM notes", [
+            web.Row.of(["id", "title"], [web.Value.Int { value: 1 }, web.Value.Text { value: "first" }]),
+        ])
+        let rows = web.D1.query("DB", "SELECT id, title FROM notes", [])?
+        assert rows.len() == 1 && rows[0].int("id") == 1 && rows[0].text("title") == "first"
+        assert rows[0].is_null("nope")
+        let r = web.D1.run("DB", "INSERT INTO notes (title) VALUES (?)", [web.Value.Text { value: "x" }])?
+        assert r.changes == 1
+        assert web.D1Control.log() == ["SELECT id, title FROM notes", "INSERT INTO notes (title) VALUES (?) [\"x\"]"]
+    }
+}
+
+test "d1 wire: values and rows round trip" {
+    let vs: Vec<web.Value> = [web.Value.Null, web.Value.Int { value: -3 }, web.Value.Real { value: 2.5 }, web.Value.Text { value: "hé" }, web.Value.Blob { value: b"\x00\x01" }]
+    let enc = web.encode_values(vs)
+    assert web.decode_values(enc.view_of())? == vs
+    // two columns, one row: (7, "a")
+    let rows: std.bytes.Bytes = std.bytes.Bytes.new()
+    rows.push_u32_le(2)
+    rows.push_u32_le(2); rows.push_str("id")
+    rows.push_u32_le(1); rows.push_str("t")
+    rows.push_u32_le(1)
+    rows.push_byte(1); rows.push_u64_le(7)
+    rows.push_byte(3); rows.push_u32_le(1); rows.push_str("a")
+    let got = web.decode_rows(rows.view_of())?
+    assert got.len() == 1 && got[0].int("id") == 7 && got[0].text("t") == "a"
+}
+
+test "fetch fake: replies by url, records requests" {
+    provide { web.Fetch.Fake } {
+        web.FetchControl.reply("https://api.test/x", web.Response.json(200, "{\"ok\":true}"))
+        let res = web.fetch_url("https://api.test/x")?
+        assert res.status == 200 && res.text_body() == "{\"ok\":true}"
+        let missing: bool = try { let _ = web.fetch_url("https://api.test/y")?; false } catch { web.BindingError { .. } => true }
+        assert missing
+        assert web.FetchControl.sent().len() == 2
+    }
+}
+
+test "fetch wire: response decodes" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(201)
+    let hs: str = "content-type: text/plain\nx-a: 1\n"
+    b.push_u32_le(hs.len().to_u32()); b.push_str(hs)
+    b.push_u32_le(2); b.push_str("ok")
+    let r = web.decode_response(b.view_of())?
+    assert r.status == 201 && r.headers.get("X-A") == .Some("1") && r.text_body() == "ok"
+}
+
+test "r2 memory: put, get, delete" {
+    provide { web.R2.Memory } {
+        web.R2.put("FILES", "a.txt", b"hello", "text/plain")?
+        let o = web.R2.get("FILES", "a.txt")? ?? web.Object { body: [] }
+        assert o.content_type == "text/plain" && o.body == b"hello"
+        web.R2.delete("FILES", "a.txt")?
+        assert web.R2.get("FILES", "a.txt")? is .None
+    }
+}
+
+test "testing bundle provides every binding" {
+    provide { web.Testing } {
+        web.Kv.put("K", "a", "1")?
+        web.VarsControl.set("V", "2")
+        assert web.Kv.get("K", "a")? == .Some("1") && web.Vars.get("V") == .Some("2")
+        assert web.D1.query("DB", "SELECT 1", [])?.len() == 0
+    }
+}

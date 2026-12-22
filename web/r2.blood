@@ -1,0 +1,48 @@
+/// Cloudflare R2 (object storage) as a service: bytes under string keys in a bucket bound as
+/// `binding`, each with a content type.
+///
+///     web.R2.put("FILES", "a.txt", b"hello", "text/plain")?
+///     if web.R2.get("FILES", "a.txt")? is .Some(obj) { obj.body }
+///
+/// `web.R2.Live` (web_host) calls `env.FILES.get/put/delete`; `web.R2.Memory` keeps objects in
+/// memory for tests.
+namespace web
+
+pub struct web.Object {
+    pub body: Vec<u8>
+    pub content_type: str = "application/octet-stream"
+}
+
+pub service web.R2 {
+    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError };
+    fn put(binding: str, key: str, body: [u8], content_type: str) fails { web.BindingError };
+    fn delete(binding: str, key: str) fails { web.BindingError };
+}
+
+/// In-memory buckets for tests: each starts empty and exists on first use.
+pub layer web.R2.Memory: web.R2 {
+    let state: std.sync.Shared<std.sync.Mutex<Map<str, web.Object>>> =
+        std.sync.Shared.new_mutex<Map<str, web.Object>>(Map.new())
+    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError } {
+        let got: Option<web.Object> = .None
+        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all =>
+            got = all.lookup("$binding/$key")
+        }
+        got
+    }
+    fn put(binding: str, key: str, body: [u8], content_type: str) fails { web.BindingError } {
+        let o: web.Object = web.Object { body: body.to_vec(), content_type: content_type.clone() }
+        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all => all.insert("$binding/$key", o.clone()) }
+    }
+    fn delete(binding: str, key: str) fails { web.BindingError } {
+        std.sync.Shared.with_mutex<Map<str, web.Object>, ()>(state) { mut all => { let _ = all.remove("$binding/$key") } }
+    }
+}
+
+/// An object as the shim sends it back: content type (u32 length + text), then body.
+pub fn web.decode_object(b: [u8]) -> web.Object fails { std.Malformed } {
+    let at: u64 = 0
+    let content_type: str = web.wire_str(b, mut at)?
+    let body: Vec<u8> = web.wire_bytes(b, mut at)?
+    web.Object { body, content_type }
+}

@@ -1,12 +1,11 @@
-/// The Worker module: `notes.handle` with the host's layers. Built for wasm32 only.
+/// The Worker module: `notes.App.handle` with the host's layers. Built for wasm32 only.
+/// (`artery build` writes this file for an app; the example keeps its own copy.)
 namespace notes.worker
 
-/// The module's entry for each request: the shim passes the request's bytes and gets the
-/// response through `bw_respond`.
-@export("bw_handle")
-pub fn bw_handle(req: [u8]) -> u32 {
-    provide { web.host.Sys, web.Kv.Live, web.Vars.Live } {
-        web.host.respond(notes.handle(web.host.request(req)))
+@export("artery_handle")
+pub fn artery_handle(req: [u8]) -> u32 {
+    provide { web.host.Worker, notes.App.Live } {
+        web.host.respond(notes.App.handle(web.host.request(req)))
     }
     0
 }

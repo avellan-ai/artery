@@ -1,0 +1,7 @@
+/// expect: `home` needs a route attribute
+namespace web.refusals
+
+@derive(web.Routes)
+pub service web.refusals.BadRoutes3 {
+    fn home() -> web.Response
+}

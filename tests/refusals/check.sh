@@ -1,10 +1,10 @@
 #!/bin/sh
 # Compile-fail tests: each fixture here must be refused by `blood check`, with the text its
 # `/// expect:` first line names. Stages a throwaway copy of the web package plus one fixture,
-# so the checkout is never touched. Usage: sh web/refusals/check.sh [fixture.blood ...]
+# so the checkout is never touched. Usage: sh tests/refusals/check.sh [fixture.blood ...]
 set -u
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
-web=$(dirname -- "$here")
+web=$(cd -- "$here/../../web" && pwd -P)
 blood=${BLOOD:-blood}
 [ $# -gt 0 ] || set -- "$here"/*.blood
 pass=0

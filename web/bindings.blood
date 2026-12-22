@@ -79,3 +79,6 @@ priv fn mem_kv_put(state: std.sync.Shared<std.sync.Mutex<Map<str, Map<str, str>>
         all.insert(binding.clone(), move ns)
     }
 }
+
+/// Every binding's test layer, for `provide { web.Testing, my.App.Live } { .. }`.
+pub bundle web.Testing = { web.Kv.Memory, web.Vars.Memory, web.D1.Fake, web.Fetch.Fake, web.R2.Memory }

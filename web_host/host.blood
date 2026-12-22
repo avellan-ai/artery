@@ -7,21 +7,35 @@
 namespace web.host
 
 pub extern service web.host.Sys {
-    fn kv_get(binding: [u8], key: [u8]) -> i32 = "bw_kv_get";
-    fn kv_put(binding: [u8], key: [u8], value: [u8]) -> i32 = "bw_kv_put";
-    fn kv_delete(binding: [u8], key: [u8]) -> i32 = "bw_kv_delete";
-    fn var(name: [u8]) -> i32 = "bw_var";
-    fn take(mut out: [u8]) -> i32 = "bw_take";
-    fn pending() -> i32 = "bw_pending";
-    fn respond(status: u32, headers: [u8], body: [u8]) = "bw_respond";
-    fn log(line: [u8]) = "bw_log";
+    fn kv_get(binding: [u8], key: [u8]) -> i32 = "artery_kv_get";
+    fn kv_put(binding: [u8], key: [u8], value: [u8]) -> i32 = "artery_kv_put";
+    fn kv_delete(binding: [u8], key: [u8]) -> i32 = "artery_kv_delete";
+    fn var(name: [u8]) -> i32 = "artery_var";
+    fn take(mut out: [u8]) -> i32 = "artery_take";
+    fn pending() -> i32 = "artery_pending";
+    fn d1(binding: [u8], sql: [u8], params: [u8], rows: u32) -> i32 = "artery_d1";
+    fn fetch(req: [u8]) -> i32 = "artery_fetch";
+    fn r2_get(binding: [u8], key: [u8]) -> i32 = "artery_r2_get";
+    fn r2_put(binding: [u8], key: [u8], body: [u8], content_type: [u8]) -> i32 = "artery_r2_put";
+    fn r2_delete(binding: [u8], key: [u8]) -> i32 = "artery_r2_delete";
+    fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
+    fn log(level: u32, line: [u8]) = "artery_log";
 }
 
 /// The bytes a call left with the shim, `n` long.
-priv fn taken(n: i32) -> str needs { web.host.Sys } {
+priv fn taken_bytes(n: i32) -> Vec<u8> needs { web.host.Sys } {
     let buf: Vec<u8> = std.Vec.filled<u8>(n.to_u64(), 0)
     let _ = web.host.Sys.take(mut buf)
-    std.text.from_utf8_lossy(buf)
+    buf
+}
+
+/// The text a call left with the shim, `n` bytes long.
+priv fn taken(n: i32) -> str needs { web.host.Sys } {
+    std.text.from_utf8_lossy(taken_bytes(n))
+}
+
+priv fn malformed(binding: str) -> web.BindingError {
+    web.BindingError { binding: binding.clone(), reason: "the host's answer was malformed" }
 }
 
 priv fn failed(binding: str, n: i32) -> web.BindingError needs { web.host.Sys } {
@@ -56,6 +70,51 @@ pub layer web.Vars.Live: web.Vars needs { web.host.Sys } {
     }
 }
 
+pub layer web.D1.Live: web.D1 needs { web.host.Sys } {
+    fn query(binding: str, sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError } {
+        let n: i32 = web.host.Sys.d1(binding, sql, web.encode_values(params).view_of(), 1)
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_rows(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
+    }
+    fn run(binding: str, sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError } {
+        let n: i32 = web.host.Sys.d1(binding, sql, web.encode_values(params).view_of(), 0)
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_run(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) }
+    }
+}
+
+pub layer web.Fetch.Live: web.Fetch needs { web.host.Sys } {
+    fn send(req: web.Request) -> web.Response fails { web.BindingError } {
+        let n: i32 = web.host.Sys.fetch(web.encode_request(req).view_of())
+        if n < 0 { fail failed("fetch", n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { web.decode_response(bytes)? } catch { std.Malformed { .. } => fail malformed("fetch") }
+    }
+}
+
+pub layer web.R2.Live: web.R2 needs { web.host.Sys } {
+    fn get(binding: str, key: str) -> Option<web.Object> fails { web.BindingError } {
+        let n: i32 = web.host.Sys.r2_get(binding, key)
+        if n == -1 { return .None }
+        if n < 0 { fail failed(binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        .Some(try { web.decode_object(bytes)? } catch { std.Malformed { .. } => fail malformed(binding) })
+    }
+    fn put(binding: str, key: str, body: [u8], content_type: str) fails { web.BindingError } {
+        let n: i32 = web.host.Sys.r2_put(binding, key, body, content_type)
+        if n < 0 { fail failed(binding, n) }
+    }
+    fn delete(binding: str, key: str) fails { web.BindingError } {
+        let n: i32 = web.host.Sys.r2_delete(binding, key)
+        if n < 0 { fail failed(binding, n) }
+    }
+}
+
+/// Every binding's Worker layer, for the module's entry: `provide { web.host.Worker, my.App.Live }`.
+pub bundle web.host.Worker = { web.host.Sys, web.Kv.Live, web.Vars.Live, web.D1.Live, web.Fetch.Live, web.R2.Live }
+
 /// The request the shim passed to the export.
 pub fn web.host.request(bytes: [u8]) -> web.Request {
     web.decode_request(bytes) ?? web.Request { method: "GET", url: "http://invalid/" }
@@ -63,10 +122,11 @@ pub fn web.host.request(bytes: [u8]) -> web.Request {
 
 /// Hands `res` to the shim, which turns it into the Worker's `Response`.
 pub fn web.host.respond(res: web.Response) needs { web.host.Sys } {
+    if res.log.len() > 0 { web.host.Sys.log(1, res.log) }
     web.host.Sys.respond(res.status.to_u32(), web.encode_headers(res.headers), res.body.view_of())
 }
 
 /// A line in the Worker's log.
 pub fn web.host.log(line: str) needs { web.host.Sys } {
-    web.host.Sys.log(line)
+    web.host.Sys.log(0, line)
 }

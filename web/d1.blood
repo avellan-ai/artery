@@ -1,0 +1,234 @@
+/// Cloudflare D1 (SQLite) as a service:
+///
+///     let rows = web.D1.query("DB", "SELECT id, title FROM notes WHERE id = ?", [web.Value.Int(id)])?
+///     for row in rows { row.text("title") }
+///     let r = web.D1.run("DB", "INSERT INTO notes (title) VALUES (?)", [web.Value.Text(title)])?
+///
+/// On the Worker, `web.D1.Live` (web_host) calls `env.DB.prepare(sql).bind(...).all()` / `.run()`.
+/// In tests, `web.D1.Fake` answers each statement with the rows a test set for it
+/// (`web.D1Control.answer`) and keeps a log of what ran (`web.D1Control.log`).
+namespace web
+
+/// A value bound to a statement, or read from a row.
+@derive(Eq)
+pub enum web.Value {
+    Null,
+    Int { value: i64 },
+    Real { value: f64 },
+    Text { value: str },
+    Blob { value: Vec<u8> },
+}
+
+/// One result row: its values in column order.
+pub struct web.Row {
+    pub columns: Vec<str>
+    pub values: Vec<web.Value>
+}
+
+/// What `run` reports: rows changed, and the last inserted rowid.
+pub struct web.D1Run {
+    pub changes: u64 = 0
+    pub last_row_id: i64 = 0
+}
+
+pub service web.D1 {
+    /// The rows `sql` (with `?` placeholders bound to `params`) returns.
+    fn query(binding: str, sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError };
+    /// Runs a statement that returns no rows (INSERT, UPDATE, DELETE, DDL).
+    fn run(binding: str, sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError };
+}
+
+/// The value in column `name` (`Null` when there is no such column).
+pub fn web.Row.get(r: web.Row, name: str) -> web.Value {
+    for i in 0..r.columns.len() {
+        if r.columns[i] == name && i < r.values.len() { return r.values[i].clone() }
+    }
+    web.Value.Null
+}
+
+/// Column `name` as text: text as is, numbers in decimal, `""` for null or a blob.
+pub fn web.Row.text(r: web.Row, name: str) -> str {
+    match r.get(name) {
+        web.Value.Text { value } => value,
+        web.Value.Int { value } => "$value",
+        _ => "",
+    }
+}
+
+/// Column `name` as an integer (0 for null or a non-integer).
+pub fn web.Row.int(r: web.Row, name: str) -> i64 {
+    match r.get(name) {
+        web.Value.Int { value } => value,
+        _ => 0,
+    }
+}
+
+/// Whether column `name` is null (or missing).
+pub fn web.Row.is_null(r: web.Row, name: str) -> bool {
+    r.get(name) is web.Value.Null
+}
+
+/// A row for tests and fakes: `web.Row.of(["id", "title"], [web.Value.Int(1), web.Value.Text("hi")])`.
+pub fn web.Row.of(columns: Vec<str>, values: Vec<web.Value>) -> web.Row {
+    web.Row { columns: columns.clone(), values: values.clone() }
+}
+
+/// Lets a test set what `web.D1.Fake` answers and read what ran.
+pub service web.D1Control {
+    /// `query` of exactly `sql` (any binding, any params) answers `rows`.
+    fn answer(sql: str, rows: Vec<web.Row>);
+    /// Every statement so far, as `sql [params]`, in order.
+    fn log() -> Vec<str>;
+}
+
+priv struct D1FakeState {
+    answers: Map<str, Vec<web.Row>>
+    log: Vec<str>
+}
+
+/// A D1 stand-in for tests: no SQL engine, just canned answers and a log.
+pub layer web.D1.Fake: web.D1, web.D1Control {
+    let state: std.sync.Shared<std.sync.Mutex<D1FakeState>> =
+        std.sync.Shared.new_mutex<D1FakeState>(D1FakeState { answers: Map.new(), log: [] })
+    fn query(binding: str, sql: str, params: Vec<web.Value>) -> Vec<web.Row> fails { web.BindingError } {
+        let _ = binding
+        let got: Vec<web.Row> = []
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st =>
+            st.log.push(web.d1_describe(sql, params))
+            got = st.answers.lookup(sql) ?? []
+        }
+        got
+    }
+    fn run(binding: str, sql: str, params: Vec<web.Value>) -> web.D1Run fails { web.BindingError } {
+        let _ = binding
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => st.log.push(web.d1_describe(sql, params)) }
+        web.D1Run { changes: 1 }
+    }
+    fn answer(sql: str, rows: Vec<web.Row>) {
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => st.answers.insert(sql.clone(), rows.clone()) }
+    }
+    fn log() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<D1FakeState, ()>(state) { mut st => out = st.log.clone() }
+        out
+    }
+}
+
+/// `sql [p1, p2]`, for the fake's log.
+pub fn web.d1_describe(sql: str, params: Vec<web.Value>) -> str {
+    let ps: Vec<str> = []
+    for p in params {
+        ps.push(match p {
+            web.Value.Null => "null",
+            web.Value.Int { value } => "$value",
+            web.Value.Real { .. } => "real",
+            web.Value.Text { value } => "\"$value\"",
+            web.Value.Blob { value } => "blob(${value.len()})",
+        })
+    }
+    if ps.len() == 0 { sql.clone() } else { "$sql [${std.text.join(ps, ", ")}]" }
+}
+
+// ── Wire format (the shim's side is js/shim.mjs) ──────────────────────────────────────────
+//
+// A value is a tag byte then its payload: 0 null; 1 int, i64 LE; 2 real, f64 bits LE; 3 text and
+// 4 blob, u32 LE length then bytes. Params cross as u32 count then values; rows come back as
+// u32 column count, columns (u32 length + UTF-8), u32 row count, then values row by row. A run
+// comes back as changes (u64 LE) and last rowid (i64 LE).
+
+priv fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn web.encode_values(values: Vec<web.Value>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(values.len().to_u32())
+    for v in values {
+        match v {
+            web.Value.Null => out.push_byte(0),
+            web.Value.Int { value } => { out.push_byte(1); put_u64(mut out, value.to_u64()) },
+            web.Value.Real { value } => { out.push_byte(2); put_u64(mut out, value.to_bits()) },
+            web.Value.Text { value } => { out.push_byte(3); out.push_u32_le(value.len().to_u32()); out.push_str(value) },
+            web.Value.Blob { value } => { out.push_byte(4); out.push_u32_le(value.len().to_u32()); out.push_bytes(value) },
+        }
+    }
+    out
+}
+
+priv fn rd_u8(b: [u8], mut at: u64) -> u8 fails { std.Malformed } {
+    if at + 1 > b.len() { fail std.Malformed { at } }
+    let v: u8 = b[at]
+    at += 1
+    v
+}
+
+pub fn web.wire_u32(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    if at + 4 > b.len() { fail std.Malformed { at } }
+    let v: u64 = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+    at += 4
+    v
+}
+
+pub fn web.wire_u64(b: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let lo: u64 = web.wire_u32(b, mut at)?
+    let hi: u64 = web.wire_u32(b, mut at)?
+    lo | (hi << 32)
+}
+
+pub fn web.wire_bytes(b: [u8], mut at: u64) -> Vec<u8> fails { std.Malformed } {
+    let n: u64 = web.wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let v: Vec<u8> = b[at..at + n].to_vec()
+    at += n
+    v
+}
+
+pub fn web.wire_str(b: [u8], mut at: u64) -> str fails { std.Malformed } {
+    let n: u64 = web.wire_u32(b, mut at)?
+    if at + n > b.len() { fail std.Malformed { at } }
+    let s: str = std.text.from_utf8_lossy(b[at..at + n])
+    at += n
+    s
+}
+
+priv fn rd_value(b: [u8], mut at: u64) -> web.Value fails { std.Malformed } {
+    let start: u64 = at
+    match rd_u8(b, mut at)? {
+        0 => web.Value.Null,
+        1 => web.Value.Int { value: web.wire_u64(b, mut at)?.to_i64() },
+        2 => web.Value.Real { value: std.f64.from_bits(web.wire_u64(b, mut at)?) },
+        3 => web.Value.Text { value: web.wire_str(b, mut at)? },
+        4 => web.Value.Blob { value: web.wire_bytes(b, mut at)? },
+        _ => fail std.Malformed { at: start },
+    }
+}
+
+pub fn web.decode_values(b: [u8]) -> Vec<web.Value> fails { std.Malformed } {
+    let at: u64 = 0
+    let n: u64 = web.wire_u32(b, mut at)?
+    let out: Vec<web.Value> = []
+    for _ in 0..n { out.push(rd_value(b, mut at)?) }
+    out
+}
+
+pub fn web.decode_rows(b: [u8]) -> Vec<web.Row> fails { std.Malformed } {
+    let at: u64 = 0
+    let ncols: u64 = web.wire_u32(b, mut at)?
+    let columns: Vec<str> = []
+    for _ in 0..ncols { columns.push(web.wire_str(b, mut at)?) }
+    let nrows: u64 = web.wire_u32(b, mut at)?
+    let rows: Vec<web.Row> = []
+    for _ in 0..nrows {
+        let values: Vec<web.Value> = []
+        for _ in 0..ncols { values.push(rd_value(b, mut at)?) }
+        rows.push(web.Row { columns: columns.clone(), values })
+    }
+    rows
+}
+
+pub fn web.decode_run(b: [u8]) -> web.D1Run fails { std.Malformed } {
+    let at: u64 = 0
+    let changes: u64 = web.wire_u64(b, mut at)?
+    let last: u64 = web.wire_u64(b, mut at)?
+    web.D1Run { changes, last_row_id: last.to_i64() }
+}

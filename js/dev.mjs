@@ -1,4 +1,4 @@
-// Serves a blood-web Worker under local workerd (Miniflare 5), with a KV namespace NOTES kept in
+// Serves a artery Worker under local workerd (Miniflare 5), with a KV namespace NOTES kept in
 // .mf/ and a GREETING variable. Usage: node js/dev.mjs [wasm] [port] [--no-pool] [--js]
 // (--js serves js/twin.mjs, the plain-JavaScript twin, for comparison)
 import fs from "node:fs";
@@ -20,7 +20,7 @@ const mf = new Miniflare({
   resourcePersistencePath: ".mf",
   workers: [{
     config: {
-      name: "blood-web-notes",
+      name: "artery-notes",
       compatibilityDate: "2026-12-01",
       env: {
         GREETING: { type: "text", value: "Hello from Blood" },
@@ -40,4 +40,4 @@ const mf = new Miniflare({
   }],
 });
 const url = await mf.ready;
-console.log(`blood-web on ${url} (${twin ? "JS twin" : `pool ${pool ? "on" : "off"}`})`);
+console.log(`artery on ${url} (${twin ? "JS twin" : `pool ${pool ? "on" : "off"}`})`);

@@ -42,47 +42,67 @@ priv fn page(title: str, move content: web.SafeHtml) -> web.Response {
     web.Response.html(200, web.render(Layout { title: title.clone(), content }))
 }
 
-priv fn home() -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
-    let seen: str = web.Kv.get("NOTES", "visits")? ?? "0"
-    let visits: u64 = (std.num.parse_u64(seen) ?? 0) + 1
-    web.Kv.put("NOTES", "visits", "$visits")?
-    let text: str = web.Kv.get("NOTES", "notes")? ?? ""
-    let notes: Vec<str> = if text.len() == 0 { [] } else { text.split("\n") }
-    let greeting: str = web.Vars.get("GREETING") ?? "Notes"
-    let has_notes: bool = notes.len() > 0
-    page("Notes", web.render(HomePage { greeting, visits, has_notes, notes, name: "Blood & <friends>" }))
+/// The Worker's routes. `notes.App.handle` (derived) dispatches a request to them.
+@derive(web.Routes)
+pub service notes.App {
+    @web.get("/")
+    fn home() -> web.Response fails { web.BindingError }
+
+    @web.get("/hello/{name}")
+    fn hello(name: str) -> web.Response
+
+    @web.post("/notes")
+    fn add(req: web.Request) -> web.Response fails { web.BindingError }
+
+    @web.get("/notes/{n}")
+    fn note(n: u64) -> web.Response fails { web.BindingError }
+
+    @web.get("/boom")
+    fn boom() -> str
 }
 
-priv fn add_note(req: web.Request) -> web.Response needs { web.Kv } fails { web.BindingError } {
-    let note: str = (req.form("text") ?? "").replace("\n", " ").trim()
-    if note.len() > 0 {
-        let text: str = web.Kv.get("NOTES", "notes")? ?? ""
-        if text.len() > 0 { text.push("\n") }
-        text.push(note)
-        web.Kv.put("NOTES", "notes", text)?
+/// The app itself, over KV and the Worker's variables.
+pub layer notes.App.Live: notes.App needs { web.Kv, web.Vars } {
+    fn home() -> web.Response fails { web.BindingError } {
+        let seen: str = web.Kv.get("NOTES", "visits")? ?? "0"
+        let visits: u64 = (std.num.parse_u64(seen) ?? 0) + 1
+        web.Kv.put("NOTES", "visits", "$visits")?
+        let notes: Vec<str> = all_notes()?
+        let greeting: str = web.Vars.get("GREETING") ?? "Notes"
+        let has_notes: bool = notes.len() > 0
+        page("Notes", web.render(HomePage { greeting, visits, has_notes, notes, name: "Blood & <friends>" }))
     }
-    web.Response.redirect("/")
-}
 
-priv fn route(req: web.Request) -> web.Response needs { web.Kv, web.Vars } fails { web.BindingError } {
-    if req.route("GET", "/") is .Some(_) { return home()? }
-    if req.route("GET", "/hello/{name}") is .Some(p) {
-        return page("Hello", web.render(HelloPage { name: p.get("name") }))
+    fn hello(name: str) -> web.Response {
+        page("Hello", web.render(HelloPage { name: name.clone() }))
     }
-    if req.route("POST", "/notes") is .Some(_) { return add_note(req)? }
-    if req.route("GET", "/boom") is .Some(_) {
+
+    fn add(req: web.Request) -> web.Response fails { web.BindingError } {
+        let note: str = (req.form("text") ?? "").replace("\n", " ").trim()
+        if note.len() > 0 {
+            let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+            if text.len() > 0 { text.push("\n") }
+            text.push(note)
+            web.Kv.put("NOTES", "notes", text)?
+        }
+        web.Response.redirect("/")
+    }
+
+    /// The nth note (from 1), or a 404.
+    fn note(n: u64) -> web.Response fails { web.BindingError } {
+        let notes: Vec<str> = all_notes()?
+        if n == 0 || n > notes.len() { return web.Response.not_found() }
+        page("Note $n", web.render(HelloPage { name: notes[n - 1].clone() }))
+    }
+
+    fn boom() -> str {
         // A bug on purpose: indexing past the end traps, and the shim answers 500.
         let none: Vec<str> = []
-        return web.Response.text(200, none[3])
+        none[3].clone()
     }
-    web.Response.not_found()
 }
 
-/// The Worker's handler: plain Blood, testable with the `.Memory` layers.
-pub fn notes.handle(req: web.Request) -> web.Response needs { web.Kv, web.Vars } {
-    try {
-        route(req)?
-    } catch {
-        web.BindingError { binding, reason } => web.Response.text(500, "KV $binding: $reason\n"),
-    }
+priv fn all_notes() -> Vec<str> needs { web.Kv } fails { web.BindingError } {
+    let text: str = web.Kv.get("NOTES", "notes")? ?? ""
+    if text.len() == 0 { [] } else { text.split("\n") }
 }

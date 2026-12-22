@@ -1,0 +1,8 @@
+/// expect: `hello`'s parameter `who` is not in its path "/hello/{name}"
+namespace web.refusals
+
+@derive(web.Routes)
+pub service web.refusals.BadRoutes2 {
+    @web.get("/hello/{name}")
+    fn hello(name: str, who: str) -> str
+}

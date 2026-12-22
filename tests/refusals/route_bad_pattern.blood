@@ -1,0 +1,8 @@
+/// expect: `files`'s path "/f/{*rest}/x": {*rest} (the rest of the path) goes last
+namespace web.refusals
+
+@derive(web.Routes)
+pub service web.refusals.BadRoutes5 {
+    @web.get("/f/{*rest}/x")
+    fn files(rest: str) -> str
+}

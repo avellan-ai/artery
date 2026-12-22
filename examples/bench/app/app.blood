@@ -1,0 +1,110 @@
+/// artery-bench: the routes measured on a real Worker (/hello, a template page, KV, D1),
+/// plus R2 and fetch for an end-to-end check of every binding.
+namespace bench
+
+@derive(web.Template)
+@web.html("""
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{content}</body></html>
+    """)
+pub struct Layout {
+    title: str
+    content: web.SafeHtml
+}
+
+pub struct Item {
+    pub name: str
+    pub slug: str
+    pub price: u64
+}
+
+@derive(web.Template)
+@web.html("""
+    <main>
+      <h1>{heading}</h1>
+      <table>{#each items as it}<tr><td><a href="/items/{it.slug}">{it.name}</a></td><td>{it.price}</td></tr>{/each}</table>
+    </main>
+    """)
+pub struct ListPage {
+    heading: str
+    items: Vec<bench.Item>
+}
+
+@derive(web.Routes)
+pub service bench.App {
+    @web.get("/hello/{name}")
+    fn hello(name: str) -> str
+
+    @web.get("/page")
+    fn page() -> web.Response
+
+    @web.get("/kv")
+    fn kv(req: web.Request) -> str fails { web.BindingError }
+
+    @web.post("/d1/setup")
+    fn d1_setup() -> str fails { web.BindingError }
+
+    @web.get("/d1/{id}")
+    fn d1(id: i64) -> web.Response fails { web.BindingError }
+
+    @web.get("/r2")
+    fn r2() -> str fails { web.BindingError }
+
+    @web.get("/fetch")
+    fn fetch() -> str fails { web.BindingError }
+}
+
+pub layer bench.App.Live: bench.App needs { web.Kv, web.D1, web.R2, web.Fetch } {
+    fn hello(name: str) -> str { "Hello, $name!\n" }
+
+    fn page() -> web.Response {
+        let items: Vec<bench.Item> = []
+        for i in 0..20u64 {
+            items.push(bench.Item { name: "Item <$i> & co", slug: "item-$i", price: 100 + i * 7 })
+        }
+        web.Response.html(200, web.render(Layout { title: "Bench", content: web.render(ListPage { heading: "Twenty items", items }) }))
+    }
+
+    /// One KV read and one write. The write goes to a key of its own (the request's cf-ray),
+    /// since KV takes about one write a second to any one key.
+    fn kv(req: web.Request) -> str fails { web.BindingError } {
+        let n: u64 = (std.num.parse_u64(web.Kv.get("KV", "count")? ?? "0") ?? 0) + 1
+        let key: str = "hit-".concat(req.header("cf-ray") ?? "local")
+        web.Kv.put("KV", key, "$n")?
+        "count $n, wrote $key\n"
+    }
+
+    fn d1_setup() -> str fails { web.BindingError } {
+        let _ = web.D1.run("DB", "CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL)", [])?
+        let _ = web.D1.run("DB", "DELETE FROM items", [])?
+        for i in 1..21i64 {
+            let _ = web.D1.run("DB", "INSERT INTO items (id, name, price) VALUES (?, ?, ?)", [
+                web.Value.Int { value: i }, web.Value.Text { value: "Item $i" }, web.Value.Int { value: 100 + i * 7 },
+            ])?
+        }
+        "seeded 20 items\n"
+    }
+
+    /// One D1 query: a row by id.
+    fn d1(id: i64) -> web.Response fails { web.BindingError } {
+        let rows: Vec<web.Row> = web.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [web.Value.Int { value: id }])?
+        if rows.len() == 0 { return web.Response.not_found() }
+        let r: web.Row = rows[0].clone()
+        web.Response.json(200, "{\"id\":${r.int("id")},\"name\":\"${r.text("name")}\",\"price\":${r.int("price")}}")
+    }
+
+    fn r2() -> str fails { web.BindingError } {
+        web.R2.put("FILES", "hello.txt", b"hello from blood", "text/plain")?
+        match web.R2.get("FILES", "hello.txt")? {
+            .Some(o) => "${o.content_type}: ${std.text.from_utf8_lossy(o.body)}\n",
+            .None => "missing\n",
+        }
+    }
+
+    fn fetch() -> str fails { web.BindingError } {
+        let res: web.Response = web.fetch_url("https://example.com/")?
+        let body: str = res.text_body()
+        let title: str = if body.contains("<title>Example Domain</title>") { "Example Domain" } else { "?" }
+        "status ${res.status}, ${body.len()} bytes, title: $title\n"
+    }
+}

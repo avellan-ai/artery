@@ -4,3 +4,6 @@ build/
 *.wasm
 .wrangler/
 .mf/
+.artery/
+.cloudflare/
+examples/bench/windows.json

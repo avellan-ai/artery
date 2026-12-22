@@ -12,7 +12,7 @@ export default defineConfig({
 			// More bindings, each read by name from Blood:
 			//   NOTES: bindings.kv({ id: "<namespace id>" }),          web.Kv.get("NOTES", key)
 			//   DB: bindings.d1({ name: "<db>", id: "<database id>" }),  web.D1.query("DB", sql, params)
-			//   FILES: bindings.r2({ bucketName: "<bucket>" }),        web.R2.get("FILES", key)
+			//   FILES: bindings.r2({ name: "<bucket>" }),        web.R2.get("FILES", key)
 		},
 	},
 });

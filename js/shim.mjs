@@ -222,10 +222,7 @@ export function blood(module, options = {}) {
 
   async function fetch(request, env) {
     const body = new Uint8Array(await request.arrayBuffer());
-    const t0 = performance.now();
-    const fresh = pool.length === 0;
     const it = pool.pop() ?? instantiate();
-    const t1 = performance.now();
     it.ctx.env = env;
     it.ctx.out = null;
     it.ctx.pending = null;
@@ -246,8 +243,6 @@ export function blood(module, options = {}) {
     it.ctx.out = null;
     if (ok && reuse && pool.length < POOL_MAX && it.inst.exports.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
     if (!ok) return new Response("Internal Server Error\n", { status: 500 });
-    const t2 = performance.now();
-    out.headers.set("server-timing", `inst;dur=${(t1 - t0).toFixed(3)};desc="${fresh ? "new" : "pooled"}", blood;dur=${(t2 - t1).toFixed(3)}`);
     const noBody = request.method === "HEAD" || out.status === 204 || out.status === 304;
     return new Response(noBody ? null : out.body, { status: out.status, headers: out.headers });
   };

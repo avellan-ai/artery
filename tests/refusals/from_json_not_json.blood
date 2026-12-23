@@ -1,0 +1,9 @@
+/// expect: no impl of `std.Json` for `artery.refusals.Plain`
+namespace artery.refusals
+
+pub struct artery.refusals.Plain { pub title: str }
+@derive(artery.Routes)
+pub service artery.refusals.From9 {
+    @artery.post("/add")
+    fn add(@artery.from(json) note: artery.refusals.Plain) -> str
+}

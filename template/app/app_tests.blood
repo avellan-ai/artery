@@ -29,6 +29,22 @@ test "typed parameters, 404 and 405" {
     }
 }
 
+test "form, query and header parameters" {
+    provide { artery.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
+        let post = artery.Request { method: "POST", url: "http://localhost/hello", body: b"name=Ada+L" }
+        post.headers.set("content-type", "application/x-www-form-urlencoded")
+        let res = {{PKG}}.App.handle(post)
+        assert res.status == 303 && res.headers.get("location") == .Some("/hello/Ada%20L")
+        assert {{PKG}}.App.handle(artery.Request.of("POST", "/hello")).status == 400
+        let rep = artery.Request.of("GET", "/api/repeat?text=hi&times=3")
+        rep.headers.set("user-agent", "tests")
+        assert {{PKG}}.App.handle(rep).text_body() == "hi hi hi (for tests)\n"
+        assert get("/api/repeat?text=yo").text_body() == "yo (for someone)\n"
+        let bad = get("/api/repeat?text=hi&times=lots")
+        assert bad.status == 400 && bad.text_body() == "Bad Request: query parameter \"times\" must be a whole number, not \"lots\"\n"
+    }
+}
+
 test "files: upload, list, serve" {
     provide { artery.Testing, Notes.Memory, Files.Memory, {{PKG}}.App.Live } {
         let up = artery.Request.of("PUT", "/files/notes/a.txt")

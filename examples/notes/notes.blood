@@ -59,7 +59,7 @@ pub service notes.App {
     fn hello(name: str) -> artery.Response
 
     @artery.post("/notes")
-    fn add(req: artery.Request) -> artery.Response fails { artery.BindingError }
+    fn add(@artery.from(form) text: Option<str>) -> artery.Response fails { artery.BindingError }
 
     @artery.get("/notes/{n}")
     fn note(n: u64) -> artery.Response fails { artery.BindingError }
@@ -84,8 +84,8 @@ pub layer notes.App.Live: notes.App needs { notes.Store, artery.Vars } {
         page("Hello", artery.render(HelloPage { name: name.clone() }))
     }
 
-    fn add(req: artery.Request) -> artery.Response fails { artery.BindingError } {
-        let note: str = (req.form("text") ?? "").replace("\n", " ").trim()
+    fn add(text: Option<str>) -> artery.Response fails { artery.BindingError } {
+        let note: str = (text ?? "").replace("\n", " ").trim()
         if note.len() > 0 {
             let text: str = notes.Store.get("notes")? ?? ""
             if text.len() > 0 { text.push("\n") }

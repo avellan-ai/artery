@@ -19,6 +19,7 @@ pub struct Layout {
       <h1>{greeting}</h1>
       <p>Visit number {visits}.</p>
       <ul>{#each names as n}<li><a href="/hello/{n}">Say hello to {n}</a></li>{/each}</ul>
+      <form method="post" action="/hello"><input name="name" placeholder="Your name"> <button>Say hello</button></form>
       <h2>Files</h2>
       <ul>{#each files as f}<li><a href="/files/{f}">{f}</a></li>{/each}</ul>
       <p>Add one with <code>curl -T photo.jpg -H 'content-type: image/jpeg' http://localhost:8787/files/photo.jpg</code></p>
@@ -63,8 +64,17 @@ pub service {{PKG}}.App {
     @artery.get("/hello/{name}")
     fn hello(name: str) -> artery.Response
 
+    /// A form post: `name` is a field of the body. A missing field is a 400.
+    @artery.post("/hello")
+    fn greet(@artery.from(form) name: str) -> artery.Response
+
     @artery.get("/api/add/{a}/{b}")
     fn add(a: i64, b: i64) -> artery.Response
+
+    /// Query and header parameters: `/api/repeat?text=hi&times=3`. `times` may be left out;
+    /// `user_agent` is the user-agent header. A `times` that isn't a number is a 400.
+    @artery.get("/api/repeat")
+    fn repeat(@artery.from(query) text: str, @artery.from(query) times: Option<u64>, @artery.from(header) user_agent: Option<str>) -> artery.Response
 
     @artery.get("/files/{*key}")
     fn file(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError }
@@ -87,8 +97,18 @@ pub layer {{PKG}}.App.Live: {{PKG}}.App needs { Notes, Files, artery.Vars } {
         page("Hello", artery.render(HelloPage { name: name.clone() }))
     }
 
+    fn greet(name: str) -> artery.Response {
+        artery.Response.redirect("/hello/${artery.url_encode(name)}")
+    }
+
     fn add(a: i64, b: i64) -> artery.Response {
         artery.Response.json(200, "{\"sum\":${a + b}}")
+    }
+
+    fn repeat(text: str, times: Option<u64>, user_agent: Option<str>) -> artery.Response {
+        let out: Vec<str> = []
+        for _ in 0..(times ?? 1) { out.push(text.clone()) }
+        artery.Response.text(200, "${std.text.join(out, " ")} (for ${user_agent ?? "someone"})\n")
     }
 
     /// Streams the object from R2 (with ETag, 304 and Range handled), or 404.

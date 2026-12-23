@@ -39,7 +39,7 @@ pub service bench.App {
     fn page() -> artery.Response
 
     @artery.get("/kv")
-    fn kv(req: artery.Request) -> str fails { artery.BindingError }
+    fn kv(@artery.from(header) cf_ray: Option<str>) -> str fails { artery.BindingError }
 
     @artery.post("/d1/setup")
     fn d1_setup() -> str fails { artery.BindingError }
@@ -84,10 +84,11 @@ pub layer bench.App.Live: bench.App needs { bench.Counts, bench.Db, bench.Files,
     }
 
     /// One KV read and one write. The write goes to a key of its own (the request's cf-ray),
-    /// since KV takes about one write a second to any one key.
-    fn kv(req: artery.Request) -> str fails { artery.BindingError } {
+    /// since KV takes about one write a second to any one key. Only that header crosses into
+    /// the module.
+    fn kv(cf_ray: Option<str>) -> str fails { artery.BindingError } {
         let n: u64 = (std.num.parse_u64(bench.Counts.get("count")? ?? "0") ?? 0) + 1
-        let key: str = "hit-".concat(req.header("cf-ray") ?? "local")
+        let key: str = "hit-".concat(cf_ray ?? "local")
         bench.Counts.put(key, "$n")?
         "count $n, wrote $key\n"
     }

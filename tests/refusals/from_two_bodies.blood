@@ -1,0 +1,9 @@
+/// expect: `add` reads its body twice (`title` and `note`)
+namespace artery.refusals
+
+pub struct artery.refusals.NoteIn { pub title: str }
+@derive(artery.Routes)
+pub service artery.refusals.From6 {
+    @artery.post("/add")
+    fn add(@artery.from(form) title: str, @artery.from(json) note: artery.refusals.NoteIn) -> str
+}

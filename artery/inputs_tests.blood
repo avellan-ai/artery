@@ -1,0 +1,148 @@
+namespace artery
+
+@derive(std.Json)
+pub struct artery.InNote {
+    pub title: str
+    pub stars: u64
+}
+
+@derive(artery.Routes)
+pub service artery.InApp {
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>, @artery.from(header) accept_language: Option<str>) -> str
+
+    @artery.get("/tags")
+    fn tags(@artery.from(query) tag: Vec<str>, @artery.from(query) n: Vec<i64>, @artery.from(query) draft: bool, @artery.from(query) wide: Option<bool>) -> str
+
+    @artery.post("/notes")
+    fn add(@artery.from(form) title: str, @artery.from(form) body: Option<str>) -> artery.Response
+
+    @artery.get("/me/{id}")
+    fn me(id: u64, @artery.from(cookie) sid: str, @artery.from("x-tenant", header) tenant: Option<str>, @artery.from(query, name: "v") verbose: bool) -> str
+
+    @artery.post("/json")
+    fn json(@artery.from(json) note: artery.InNote, @artery.from(header) x_trace: Option<str>) -> str
+
+    @artery.put("/both")
+    fn both(req: artery.Request, @artery.from(query) k: i64) -> str
+}
+
+pub layer artery.InApp.Test: artery.InApp {
+    fn search(q: str, page: Option<u64>, accept_language: Option<str>) -> str {
+        "q=$q page=${page ?? 1} lang=${accept_language ?? "-"}"
+    }
+    fn tags(tag: Vec<str>, n: Vec<i64>, draft: bool, wide: Option<bool>) -> str {
+        let total: i64 = 0
+        for x in n { total += x }
+        let w: str = match wide { .Some(true) => "yes", .Some(false) => "no", .None => "-" }
+        "${std.text.join(tag, ",")} sum=$total draft=$draft wide=$w"
+    }
+    fn add(title: str, body: Option<str>) -> artery.Response {
+        artery.Response.text(201, "$title|${body ?? "(none)"}")
+    }
+    fn me(id: u64, sid: str, tenant: Option<str>, verbose: bool) -> str {
+        "$id $sid ${tenant ?? "-"} $verbose"
+    }
+    fn json(note: artery.InNote, x_trace: Option<str>) -> str {
+        "${note.title}: ${note.stars} (${x_trace ?? "-"})"
+    }
+    fn both(req: artery.Request, k: i64) -> str { "${req.method} $k" }
+}
+
+priv fn inr(method: str, path: str) -> artery.Response needs { artery.InApp } {
+    artery.InApp.handle(artery.Request.of(method, path))
+}
+
+priv fn with_header(r: artery.Request, name: str, value: str) -> artery.Request {
+    let out: artery.Request = r.clone()
+    out.headers.set(name, value)
+    out
+}
+
+test "query parameters: required, optional, typed, repeated, bool flags" {
+    provide { artery.InApp.Test } {
+        assert inr("GET", "/search?q=fish+%26+chips").text_body() == "q=fish & chips page=1 lang=-"
+        assert inr("GET", "/search?page=3&q=x").text_body() == "q=x page=3 lang=-"
+        assert inr("GET", "/search?q=").text_body() == "q= page=1 lang=-"
+        let miss = inr("GET", "/search")
+        assert miss.status == 400
+        assert miss.text_body() == "Bad Request: missing query parameter \"q\"\n"
+        let bad = inr("GET", "/search?q=x&page=two")
+        assert bad.status == 400
+        assert bad.text_body() == "Bad Request: query parameter \"page\" must be a whole number, not \"two\"\n"
+        assert inr("GET", "/tags?tag=a&n=2&tag=b&n=-5").text_body() == "a,b sum=-3 draft=false wide=-"
+        assert inr("GET", "/tags?draft&wide=off").text_body() == " sum=0 draft=true wide=no"
+        assert inr("GET", "/tags?draft=YES&wide=1").text_body() == " sum=0 draft=true wide=yes"
+        assert inr("GET", "/tags?draft=maybe").status == 400
+        assert inr("GET", "/tags?n=1&n=x").status == 400
+    }
+}
+
+test "header and cookie parameters" {
+    provide { artery.InApp.Test } {
+        let r = with_header(artery.Request.of("GET", "/search?q=a"), "Accept-Language", "fr-CA")
+        assert artery.InApp.handle(r).text_body() == "q=a page=1 lang=fr-CA"
+        let me = with_header(artery.Request.of("GET", "/me/7?v=1"), "cookie", "theme=dark; sid=\"tok%209\"")
+        let me2 = with_header(me, "X-Tenant", "acme")
+        assert artery.InApp.handle(me2).text_body() == "7 tok 9 acme true"
+        let none = artery.InApp.handle(artery.Request.of("GET", "/me/7"))
+        assert none.status == 400 && none.text_body() == "Bad Request: missing cookie \"sid\"\n"
+        // A path that doesn't parse still falls through to a 404, before any parameter is read.
+        assert inr("GET", "/me/x").status == 404
+    }
+}
+
+test "form bodies: urlencoded and multipart" {
+    provide { artery.InApp.Test } {
+        let post = artery.Request { method: "POST", url: "http://localhost/notes", body: b"title=Hi+there&body=a%3Db" }
+        let a = artery.InApp.handle(with_header(post, "content-type", "application/x-www-form-urlencoded"))
+        assert a.status == 201 && a.text_body() == "Hi there|a=b"
+        let bare = artery.Request { method: "POST", url: "http://localhost/notes", body: b"title=x" }
+        assert artery.InApp.handle(bare).text_body() == "x|(none)"
+        let missing = artery.InApp.handle(artery.Request { method: "POST", url: "http://localhost/notes", body: b"body=1" })
+        assert missing.status == 400 && missing.text_body() == "Bad Request: missing form field \"title\"\n"
+        let mp = artery.Request {
+            method: "POST", url: "http://localhost/notes",
+            body: b"--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nLine one\r\nline two\r\n--XyZ\r\nContent-Disposition: form-data; name=\"body\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nfile text\r\n--XyZ--\r\n",
+        }
+        let m = artery.InApp.handle(with_header(mp, "Content-Type", "multipart/form-data; boundary=XyZ"))
+        assert m.status == 201 && m.text_body() == "Line one\r\nline two|file text"
+        let wrong = artery.InApp.handle(with_header(post, "content-type", "application/json"))
+        assert wrong.status == 415
+    }
+}
+
+test "JSON bodies" {
+    provide { artery.InApp.Test } {
+        let post = artery.Request { method: "POST", url: "http://localhost/json", body: b"{\"title\":\"Fish\",\"stars\":4}" }
+        assert artery.InApp.handle(with_header(post, "content-type", "application/json")).text_body() == "Fish: 4 (-)"
+        let traced = with_header(post, "x-trace", "abc")
+        assert artery.InApp.handle(traced).text_body() == "Fish: 4 (abc)"
+        let bad = artery.InApp.handle(artery.Request { method: "POST", url: "http://localhost/json", body: b"{\"title\":1}" })
+        assert bad.status == 400
+        assert bad.text_body().starts_with("Bad Request: invalid JSON body")
+        let empty = artery.InApp.handle(artery.Request { method: "POST", url: "http://localhost/json" })
+        assert empty.status == 400 && empty.text_body() == "Bad Request: missing JSON body\n"
+        let form = artery.InApp.handle(with_header(post, "content-type", "text/plain"))
+        assert form.status == 415
+    }
+}
+
+test "the request and a parameter together" {
+    provide { artery.InApp.Test } {
+        assert inr("PUT", "/both?k=-2").text_body() == "PUT -2"
+    }
+}
+
+test "route_needs lists what the shim hands each route" {
+    assert artery.InApp.route_needs() == "1 - accept-language\n3 b content-type\n4 - cookie,x-tenant\n5 b content-type,x-trace"
+    assert artery.InApp.route_info(artery.Request.of("PUT", "/both")) == 13
+    assert artery.InApp.route_info(artery.Request.of("GET", "/search")) == 2
+}
+
+test "cookie values and header names" {
+    assert artery.cookie_value("a=1; b = two ; c=\"q\"", "b") == .Some("two")
+    assert artery.cookie_value("a=1; c=\"q\"", "c") == .Some("q")
+    assert artery.cookie_value("a=1", "ab") is .None
+    assert artery.header_param_name("Accept_Language") == "accept-language"
+}

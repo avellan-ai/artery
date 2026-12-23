@@ -1,0 +1,8 @@
+/// expect: `find`'s parameter `q` (from query) is a type routes cannot fill
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From3 {
+    @artery.get("/find")
+    fn find(@artery.from(query) q: f64) -> str
+}

@@ -1,0 +1,8 @@
+/// expect: `find`'s parameters `q` and `query` both read query "q"
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From5 {
+    @artery.get("/find")
+    fn find(@artery.from(query) q: str, @artery.from(query, name: "q") query: Option<str>) -> str
+}

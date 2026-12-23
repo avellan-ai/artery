@@ -1,7 +1,8 @@
 # Artery
 
 Cloudflare Workers in [Blood](https://blood-lang.org/). An app is a Blood service whose
-operations are routes, a layer that implements them, and HTML templates checked when the
+operations are routes (parameters from the path, query, form, headers, cookies or a JSON
+body), a layer that implements them, and HTML templates checked when the
 program compiles. KV, D1, R2, outgoing fetch and variables are services too, with in-memory
 layers so the whole app is tested natively.
 
@@ -19,6 +20,9 @@ pub service hello.App {
 
     @artery.get("/visits")
     fn visits() -> str fails { artery.BindingError }
+
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>) -> str
 }
 
 pub layer hello.App.Live: hello.App needs { artery.Kv } {
@@ -28,6 +32,7 @@ pub layer hello.App.Live: hello.App needs { artery.Kv } {
         artery.Kv.put("KV", "n", "$n")?
         "visit $n\n"
     }
+    fn search(q: str, page: Option<u64>) -> str { "$q, page ${page ?? 1}\n" }
 }
 
 test "visits count up" {

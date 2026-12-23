@@ -1,0 +1,8 @@
+/// expect: `find`'s parameter `x`: "x y" isn't a header name
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From8 {
+    @artery.get("/find")
+    fn find(@artery.from("x y", header) x: Option<str>) -> str
+}

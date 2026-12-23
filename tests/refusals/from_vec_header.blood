@@ -1,0 +1,8 @@
+/// expect: `find`'s parameter `langs` is a Vec, but a header has one value
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From4 {
+    @artery.get("/find")
+    fn find(@artery.from("accept-language", header) langs: Vec<str>) -> str
+}

@@ -1,0 +1,8 @@
+/// expect: unknown attribute key querry
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From2 {
+    @artery.get("/find")
+    fn find(@artery.from(querry) q: str) -> str
+}

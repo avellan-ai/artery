@@ -1,0 +1,8 @@
+/// expect: `add`'s parameter `req` is the artery.Request: it takes no @artery.from
+namespace artery.refusals
+
+@derive(artery.Routes)
+pub service artery.refusals.From7 {
+    @artery.post("/add")
+    fn add(@artery.from(form) req: artery.Request) -> str
+}

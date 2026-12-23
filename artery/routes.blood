@@ -1,5 +1,5 @@
-/// Routing as a service: each operation is a route, its parameters come from the path, and
-/// the derive writes the dispatcher.
+/// Routing as a service: each operation is a route, its parameters come from the path, the
+/// query string, the form body, headers or cookies, and the derive writes the dispatcher.
 ///
 ///     @derive(artery.Routes)
 ///     pub service notes.App {
@@ -7,21 +7,33 @@
 ///         fn home() -> artery.Response fails { artery.BindingError }
 ///         @artery.get("/notes/{id}")
 ///         fn note(id: u64) -> NotePage fails { artery.BindingError }
+///         @artery.get("/search")
+///         fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>) -> SearchPage
 ///         @artery.post("/notes")
-///         fn add(req: artery.Request) -> artery.Response fails { artery.BindingError }
+///         fn add(@artery.from(form) title: str, @artery.from(form) body: str) -> artery.Response fails { artery.BindingError }
 ///     }
 ///
 ///     pub layer notes.App.Live: notes.App needs { Notes } { .. }
 ///
 /// It writes `fn notes.App.handle(req: artery.Request) -> artery.Response needs { notes.App }`, which
-/// tries the routes in order: method (HEAD runs GET routes), then path, then typed parameters
-/// (`/notes/abc` does not match `{id}` as a `u64`). No match is a 404, or a 405 with `Allow`
-/// when the path is there under other methods.
+/// tries the routes in order: method (HEAD runs GET routes), then path, then typed path
+/// parameters (`/notes/abc` does not match `{id}` as a `u64`). No match is a 404, or a 405 with
+/// `Allow` when the path is there under other methods. Once a route matches, a missing or
+/// malformed query, form, header or cookie value is a 400 (`artery.BadInput`).
 ///
-/// An operation's parameters are, by type: `str`, `u64` or `i64`, the path segment of the same
-/// name; `artery.Request`, the request. Every `{name}` in the path must be a parameter. It returns a
-/// `artery.Response`, a `artery.SafeHtml` or a template (a 200 HTML page), or a `str` (200 text), and
-/// may declare one failure type that implements `artery.Fail`, whose `response` answers instead.
+/// An operation's parameters, by attribute and type:
+///
+/// - no attribute: `str`, `u64` or `i64` is the path segment of the same name; `artery.Request`
+///   is the request.
+/// - `@artery.from(query)`, `form`, `header`, `cookie`: `str`, `u64`, `i64` or `bool`, required;
+///   `Option<T>` when it may be absent; `Vec<T>` for every value of a repeated query key or form
+///   field. A header parameter's name is the parameter's with `_` as `-`; any source takes
+///   another name first or as `name:`: `@artery.from("x-tenant", header) tenant: str`.
+/// - `@artery.from(json)`: the body, decoded into a `@derive(std.Json)` type.
+///
+/// It returns a `artery.Response`, a `artery.SafeHtml` or a template (a 200 HTML page), or a `str`
+/// (200 text), and may declare one failure type that implements `artery.Fail`, whose `response`
+/// answers instead.
 namespace artery
 
 /// What a route attribute holds: its path pattern, `"/notes/{id}"`.
@@ -43,23 +55,45 @@ pub trait delete {}
 /// A service whose operations are routes; see the namespace doc above.
 @deriver(
     artery.derive_routes,
-    outputs: ["fn {T}.handle", "fn {T}.route_info"],
+    attr_owner: artery.from,
+    outputs: ["fn {T}.handle", "fn {T}.route_info", "fn {T}.route_needs"],
     uses: [
         artery.get, artery.post, artery.put, artery.patch, artery.delete,
         artery.Request, artery.Response, artery.SafeHtml, artery.Params,
         artery.route_hit, artery.route_params, artery.unmatched,
         artery.Params.get, artery.Params.is_u64, artery.Params.u64, artery.Params.is_i64, artery.Params.i64,
         artery.fail_response, artery.reply_html, artery.reply_text, artery.reply_template,
+        artery.Inputs, artery.inputs, artery.Inputs.failed, artery.Inputs.reply, artery.BadInput, artery.json_body,
+        artery.Inputs.str, artery.Inputs.opt_str, artery.Inputs.strs,
+        artery.Inputs.u64, artery.Inputs.opt_u64, artery.Inputs.u64s,
+        artery.Inputs.i64, artery.Inputs.opt_i64, artery.Inputs.i64s,
+        artery.Inputs.bool, artery.Inputs.opt_bool, artery.Inputs.bools,
     ],
 )
 pub trait Routes {}
 
+/// Where an argument comes from.
 @derive(Copy, Eq)
-priv enum ArgKind { Req, Str, U64, I64 }
+priv enum Src { Path, Req, Query, Form, Header, Cookie, Json }
+
+/// What it is: the value's type (for `Option<T>` and `Vec<T>`, `T`'s).
+@derive(Copy, Eq)
+priv enum ArgKind { Req, Str, U64, I64, Bool, Json }
+
+/// How many values: required, `Option<T>`, `Vec<T>`.
+@derive(Copy, Eq)
+priv enum Count { One, Opt, Many }
 
 priv struct RouteArg {
     name: str
+    src: Src
     kind: ArgKind
+    count: Count
+    /// Its name where it comes from: the path segment, query key, header (lower case) or cookie.
+    key: str
+    /// Its line in the route's inputs spec.
+    at: u64
+    ty: std.meta.Ty
     convention: std.meta.Convention
 }
 
@@ -70,6 +104,11 @@ priv struct RoutePlan {
     args: Vec<RouteArg>
     ret: std.meta.Ty
     fails: Vec<std.meta.Def>
+    /// One line per query/form/header/cookie argument, for `artery.inputs`.
+    spec: Vec<str>
+    /// What the shim must hand over for it: header names, and whether the body.
+    headers: Vec<str>
+    body: bool
 }
 
 priv struct RUses {
@@ -90,6 +129,14 @@ priv struct RUses {
     reply_html: std.meta.Def
     reply_text: std.meta.Def
     reply_template: std.meta.Def
+    inputs_ty: std.meta.Def
+    inputs: std.meta.Def
+    in_failed: std.meta.Def
+    in_reply: std.meta.Def
+    bad_input: std.meta.Def
+    json_body: std.meta.Def
+    /// Getters by kind (Str, U64, I64, Bool) and count (One, Opt, Many).
+    getters: Vec<std.meta.Def>
 }
 
 priv fn rrefuse(op: str, reason: str) -> std.meta.Refused {
@@ -97,6 +144,12 @@ priv fn rrefuse(op: str, reason: str) -> std.meta.Refused {
 }
 
 priv fn load_uses(s: std.meta.Schema) -> RUses fails { std.meta.Refused } {
+    let getters: Vec<std.meta.Def> = []
+    for k in ["str", "u64", "i64", "bool"] {
+        getters.push(std.meta.declared_use(s, "artery.Inputs.$k")?)
+        getters.push(std.meta.declared_use(s, "artery.Inputs.opt_$k")?)
+        getters.push(std.meta.declared_use(s, "artery.Inputs.${k}s")?)
+    }
     RUses {
         methods: [
             (std.meta.declared_use(s, "artery.get")?, "GET"),
@@ -121,30 +174,32 @@ priv fn load_uses(s: std.meta.Schema) -> RUses fails { std.meta.Refused } {
         reply_html: std.meta.declared_use(s, "artery.reply_html")?,
         reply_text: std.meta.declared_use(s, "artery.reply_text")?,
         reply_template: std.meta.declared_use(s, "artery.reply_template")?,
+        inputs_ty: std.meta.declared_use(s, "artery.Inputs")?,
+        inputs: std.meta.declared_use(s, "artery.inputs")?,
+        in_failed: std.meta.declared_use(s, "artery.Inputs.failed")?,
+        in_reply: std.meta.declared_use(s, "artery.Inputs.reply")?,
+        bad_input: std.meta.declared_use(s, "artery.BadInput")?,
+        json_body: std.meta.declared_use(s, "artery.json_body")?,
+        getters,
     }
 }
 
 priv fn named_path(s: std.meta.Schema, ty: std.meta.Ty) -> str {
-    let t: std.meta.Ty = match std.meta.ty_node(s, ty) {
-        std.meta.TyNode.View { elem } => elem,
-        _ => ty,
-    }
-    match std.meta.ty_node(s, t) {
+    match std.meta.ty_node(s, unview(s, ty)) {
         std.meta.TyNode.Named { def, .. } => std.meta.def_info(s, def).path,
         _ => "",
     }
 }
 
+/// A plain value's kind: `str`, `u64`, `i64`, `bool`, or `artery.Request`.
 priv fn arg_kind(s: std.meta.Schema, ty: std.meta.Ty) -> Option<ArgKind> {
-    let t: std.meta.Ty = match std.meta.ty_node(s, ty) {
-        std.meta.TyNode.View { elem } => elem,
-        _ => ty,
-    }
-    match std.meta.ty_node(s, t) {
+    match std.meta.ty_node(s, unview(s, ty)) {
         std.meta.TyNode.Str | std.meta.TyNode.Text { .. } => .Some(ArgKind.Str),
+        std.meta.TyNode.Bool => .Some(ArgKind.Bool),
         std.meta.TyNode.Scalar { kind } => match kind {
             std.meta.Scalar.U64 => .Some(ArgKind.U64),
             std.meta.Scalar.I64 => .Some(ArgKind.I64),
+            std.meta.Scalar.Bool => .Some(ArgKind.Bool),
             _ => .None,
         },
         std.meta.TyNode.Named { def, .. } => if std.meta.def_info(s, def).path == "artery.Request" { .Some(ArgKind.Req) } else { .None },
@@ -171,9 +226,99 @@ priv fn attr_path(op: str, args: Vec<std.meta.AttrArg>) -> str fails { std.meta.
     }
 }
 
+priv fn src_word(src: Src) -> str {
+    match src {
+        Src.Path => "path",
+        Src.Req => "request",
+        Src.Query => "query",
+        Src.Form => "form",
+        Src.Header => "header",
+        Src.Cookie => "cookie",
+        Src.Json => "json",
+    }
+}
+
+priv fn src_char(src: Src) -> str {
+    match src {
+        Src.Query => "q",
+        Src.Form => "f",
+        Src.Header => "h",
+        _ => "c",
+    }
+}
+
+priv fn kind_char(k: ArgKind) -> str {
+    match k {
+        ArgKind.U64 => "u",
+        ArgKind.I64 => "i",
+        ArgKind.Bool => "b",
+        _ => "s",
+    }
+}
+
+/// Whether `name` can be a header or cookie name (an HTTP token).
+priv fn is_token(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&'
+            || c == '\'' || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// What `@artery.from(..)` on parameter `p` says: its source (`.None` for no attribute) and name.
+priv fn param_from(op: str, p: std.meta.ParamSig) -> (Option<Src>, str) fails { std.meta.Refused } {
+    let src: Option<Src> = .None
+    let name: str = ""
+    for a in p.attrs {
+        if a.key == "name" {
+            match a.value {
+                std.meta.AttrValue.Str { value } => name = value.clone(),
+                _ => fail rrefuse(op, "`$op`'s parameter `${p.name}`: @artery.from's name is a string"),
+            }
+            continue
+        }
+        let on: bool = match a.value { std.meta.AttrValue.Bool { value } => value, _ => false }
+        if !on { continue }
+        let this: Src = if a.key == "path" { Src.Path }
+            else if a.key == "query" { Src.Query }
+            else if a.key == "form" { Src.Form }
+            else if a.key == "header" { Src.Header }
+            else if a.key == "cookie" { Src.Cookie }
+            else { Src.Json }
+        if src is .Some(other) {
+            fail rrefuse(op, "`$op`'s parameter `${p.name}` comes from both ${src_word(other)} and ${src_word(this)}: give @artery.from one source")
+        }
+        src = .Some(this)
+    }
+    if src is .None && (p.attrs.len() > 0) {
+        fail rrefuse(op, "`$op`'s parameter `${p.name}`: say where it comes from, like @artery.from(query) (query, form, header, cookie, json or path)")
+    }
+    (src, name)
+}
+
+/// `ty` as a sourced value: its count and the inner value's kind.
+priv fn sourced_type(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(Count, ArgKind)> {
+    let t: std.meta.Ty = unview(s, ty)
+    let (count, inner): (Count, std.meta.Ty) = match std.meta.instance_item(s, t, "std.Option") {
+        .Some(i) => (Count.Opt, i),
+        .None => match std.meta.instance_item(s, t, "std.Vec") {
+            .Some(i) => (Count.Many, i),
+            .None => (Count.One, t),
+        },
+    }
+    match arg_kind(s, inner) {
+        .Some(k) => if k == ArgKind.Req { .None } else { .Some((count, k)) },
+        .None => .None,
+    }
+}
+
 priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan fails { std.meta.Refused } {
     let name: str = op.sig.name.clone()
-    if name == "handle" || name == "route_info" { fail rrefuse(name, "an operation named `$name` would collide with the generated dispatcher") }
+    if name == "handle" || name == "route_info" || name == "route_needs" { fail rrefuse(name, "an operation named `$name` would collide with the generated dispatcher") }
     let method: str = ""
     let pattern: str = ""
     for a in op.attrs {
@@ -194,19 +339,77 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
         artery.RouteError { reason } => fail rrefuse(name, "`$name`'s path \"$pattern\": $reason"),
     }
     let args: Vec<RouteArg> = []
+    let spec: Vec<str> = []
+    let headers: Vec<str> = []
+    let body: bool = false
+    let body_by: str = ""
+    let body_json: bool = false
     for p in op.sig.params {
-        let kind: ArgKind = match arg_kind(s, p.ty) {
-            .Some(k) => k,
-            .None => fail rrefuse(name, "`$name`'s parameter `${p.name}` is a type routes cannot fill: use str, u64 or i64 for a path segment, or artery.Request"),
+        let (from, rename): (Option<Src>, str) = param_from(name, p)?
+        let plain: Option<ArgKind> = arg_kind(s, p.ty)
+        if plain is .Some(ArgKind.Req) {
+            if from is .Some(_) { fail rrefuse(name, "`$name`'s parameter `${p.name}` is the artery.Request: it takes no @artery.from") }
+            args.push(RouteArg { name: p.name.clone(), src: Src.Req, kind: ArgKind.Req, count: Count.One, key: "", at: 0, ty: p.ty, convention: p.convention })
+            continue
         }
-        if kind != ArgKind.Req && !caps.contains(p.name) {
-            fail rrefuse(name, "`$name`'s parameter `${p.name}` is not in its path \"$pattern\" (write {${p.name}} in the path, or take artery.Request)")
+        let src: Src = from ?? Src.Path
+        if src == Src.Path {
+            let kind: ArgKind = match plain {
+                .Some(k) => if k == ArgKind.Bool { fail rrefuse(name, "`$name`'s parameter `${p.name}` is a type routes cannot fill from the path: use str, u64 or i64 for a path segment, or mark it @artery.from(query) (or form, header, cookie, json)") } else { k },
+                .None => fail rrefuse(name, "`$name`'s parameter `${p.name}` is a type routes cannot fill: use str, u64 or i64 for a path segment, or artery.Request, or mark it @artery.from(query) (or form, header, cookie, json)"),
+            }
+            let key: str = if rename.len() > 0 { rename } else { p.name.clone() }
+            if !caps.contains(key) {
+                fail rrefuse(name, "`$name`'s parameter `${p.name}` is not in its path \"$pattern\" (write {$key} in the path, take artery.Request, or mark it @artery.from(query), form, header or cookie)")
+            }
+            for a in args {
+                if a.src == Src.Path && a.key == key { fail rrefuse(name, "`$name`'s parameters `${a.name}` and `${p.name}` both read {$key}") }
+            }
+            args.push(RouteArg { name: p.name.clone(), src, kind, count: Count.One, key, at: 0, ty: p.ty, convention: p.convention })
+            continue
         }
-        args.push(RouteArg { name: p.name.clone(), kind, convention: p.convention })
+        if src == Src.Json {
+            if body { fail rrefuse(name, "`$name` reads its body twice (`$body_by` and `${p.name}`): a route takes one @artery.from(json) parameter, or form fields") }
+            body = true
+            body_json = true
+            body_by = p.name.clone()
+            if !headers.contains("content-type") { headers.push("content-type") }
+            args.push(RouteArg { name: p.name.clone(), src, kind: ArgKind.Json, count: Count.One, key: "", at: 0, ty: unview(s, p.ty), convention: p.convention })
+            continue
+        }
+        let (count, kind): (Count, ArgKind) = match sourced_type(s, p.ty) {
+            .Some(ck) => ck,
+            .None => fail rrefuse(name, "`$name`'s parameter `${p.name}` (from ${src_word(src)}) is a type routes cannot fill: use str, u64, i64 or bool, Option<T> of one, or Vec<T> (query and form)"),
+        }
+        if count == Count.Many && (src == Src.Header || src == Src.Cookie) {
+            fail rrefuse(name, "`$name`'s parameter `${p.name}` is a Vec, but a ${src_word(src)} has one value: use T or Option<T>")
+        }
+        let key: str = if rename.len() > 0 { rename } else if src == Src.Header { artery.header_param_name(p.name) } else { p.name.clone() }
+        if src == Src.Header { key = artery.header_param_name(key) }
+        if key.len() == 0 { fail rrefuse(name, "`$name`'s parameter `${p.name}` has an empty name") }
+        if (src == Src.Header || src == Src.Cookie) && !is_token(key) {
+            fail rrefuse(name, "`$name`'s parameter `${p.name}`: \"$key\" isn't a ${src_word(src)} name")
+        }
+        if key.contains("\n") { fail rrefuse(name, "`$name`'s parameter `${p.name}`: a name can't hold a line break") }
+        for a in args {
+            if a.src == src && a.key == key { fail rrefuse(name, "`$name`'s parameters `${a.name}` and `${p.name}` both read ${src_word(src)} \"$key\"") }
+        }
+        if src == Src.Form {
+            if body_json { fail rrefuse(name, "`$name` reads its body twice (`$body_by` and `${p.name}`): a route takes one @artery.from(json) parameter, or form fields") }
+            body = true
+            body_by = p.name.clone()
+            if !headers.contains("content-type") { headers.push("content-type") }
+        }
+        if src == Src.Header && !headers.contains(key) { headers.push(key.clone()) }
+        if src == Src.Cookie && !headers.contains("cookie") { headers.push("cookie") }
+        let c: str = match count { Count.One => "1", Count.Opt => "?", Count.Many => "*" }
+        let at: u64 = spec.len()
+        spec.push("${src_char(src)}${kind_char(kind)}$c$key")
+        args.push(RouteArg { name: p.name.clone(), src, kind, count, key, at, ty: p.ty, convention: p.convention })
     }
     for c in caps {
         let used: bool = false
-        for a in args { if a.name == c { used = true } }
+        for a in args { if a.src == Src.Path && a.key == c { used = true } }
         if !used { fail rrefuse(name, "`$name`'s path \"$pattern\" has {$c}, but `$name` has no parameter `$c`") }
     }
     if op.sig.fails.len() > 1 {
@@ -218,7 +421,7 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
     if !ok_ret {
         fail rrefuse(name, "`$name` returns a type routes cannot answer with: return artery.Response, artery.SafeHtml, a template or str")
     }
-    RoutePlan { op: name, method, pattern, args, ret: op.sig.return_type, fails: op.sig.fails.clone() }
+    RoutePlan { op: name, method, pattern, args, ret: op.sig.return_type, fails: op.sig.fails.clone(), spec, headers, body }
 }
 
 priv fn lit(mut b: std.meta.Builder, v: str) -> std.meta.Expr {
@@ -235,7 +438,16 @@ priv fn arg_of(convention: std.meta.Convention, e: std.meta.Expr) -> std.meta.Ca
     else { std.meta.CallArg { convention: std.meta.Convention.Move, value: e } }
 }
 
-/// `if route_hit(req, M, P) { let p = route_params(req, P); if <guards> { return <answer> } }`
+priv fn getter(u: RUses, a: RouteArg) -> std.meta.Def {
+    let k: u64 = match a.kind { ArgKind.U64 => 1, ArgKind.I64 => 2, ArgKind.Bool => 3, _ => 0 }
+    let c: u64 = match a.count { Count.One => 0, Count.Opt => 1, Count.Many => 2 }
+    u.getters[k * 3 + c]
+}
+
+/// `if route_hit(req, M, P) { let p = route_params(req, P); if <guards> { <inputs>; return <answer> } }`,
+/// where <inputs> is `let route_in = artery.inputs(req, spec); if route_in.failed() { return route_in.reply() }`
+/// and `let route_j: T = try { artery.json_body<T>(req)? } catch { e => return artery.fail_response(e) }`
+/// when the route has such parameters.
 priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target: std.meta.Def, params_ty: std.meta.Ty, rp: RoutePlan) -> std.meta.Expr {
     let req: std.meta.Expr = std.meta.param(mut b, 0u32)
     let m: std.meta.Expr = lit(mut b, rp.method)
@@ -246,13 +458,26 @@ priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target
 
     let guards: Vec<std.meta.Expr> = []
     let call_args: Vec<std.meta.CallArg> = []
+    let json_ty: Option<std.meta.Ty> = .None
     for a in rp.args {
-        if a.kind == ArgKind.Req {
-            call_args.push(arg_of(a.convention, req))
+        if a.src == Src.Req {
+            call_args.push(arg_of(a.convention, std.meta.param(mut b, 0u32)))
+            continue
+        }
+        if a.src == Src.Json {
+            json_ty = .Some(a.ty)
+            call_args.push(arg_of(a.convention, std.meta.local(mut b, "route_j")))
+            continue
+        }
+        if a.src != Src.Path {
+            let inp: std.meta.Expr = std.meta.local(mut b, "route_in")
+            let at: std.meta.Expr = std.meta.u64_lit(mut b, a.at)
+            let v: std.meta.Expr = call(mut b, getter(u, a), [], [std.meta.read_arg(inp), std.meta.read_arg(at)])
+            call_args.push(arg_of(a.convention, v))
             continue
         }
         let p: std.meta.Expr = std.meta.local(mut b, "route_p")
-        let key: std.meta.Expr = lit(mut b, a.name)
+        let key: std.meta.Expr = lit(mut b, a.key)
         let getter: std.meta.Def = match a.kind {
             ArgKind.U64 => u.p_u64,
             ArgKind.I64 => u.p_i64,
@@ -261,7 +486,7 @@ priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target
         if a.kind == ArgKind.U64 || a.kind == ArgKind.I64 {
             let checker: std.meta.Def = if a.kind == ArgKind.U64 { u.p_is_u64 } else { u.p_is_i64 }
             let p2: std.meta.Expr = std.meta.local(mut b, "route_p")
-            let key2: std.meta.Expr = lit(mut b, a.name)
+            let key2: std.meta.Expr = lit(mut b, a.key)
             guards.push(call(mut b, checker, [], [std.meta.read_arg(p2), std.meta.read_arg(key2)]))
         }
         let v: std.meta.Expr = call(mut b, getter, [], [std.meta.read_arg(p), std.meta.read_arg(key)])
@@ -291,14 +516,48 @@ priv fn emit_route(mut b: std.meta.Builder, s: std.meta.Schema, u: RUses, target
         std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: answer, arms: [arm], pass_on: false })
     } else { answer }
     let ret: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: guarded_answer })
+    // The JSON body, decoded before the call; a body that doesn't decode is answered here.
+    let with_json: std.meta.Expr = match json_ty {
+        .None => ret,
+        .Some(jt) => {
+            let jreq: std.meta.Expr = std.meta.param(mut b, 0u32)
+            let dec: std.meta.Expr = call(mut b, u.json_body, [jt], [std.meta.read_arg(jreq)])
+            let prop: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
+            let bty: std.meta.Ty = std.meta.named_ty(mut b, u.bad_input)
+            let bind: std.meta.Pat = std.meta.bind_pat(mut b, "route_bad")
+            let ev: std.meta.Expr = std.meta.local(mut b, "route_bad")
+            let resp: std.meta.Expr = call(mut b, u.fail_response, [bty], [std.meta.read_arg(ev)])
+            let early: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: resp })
+            let arm: std.meta.MatchArm = std.meta.arm(mut b, bind, early)
+            let tried: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: prop, arms: [arm], pass_on: false })
+            std.meta.let_expr(mut b, "route_j", jt, tried, ret)
+        },
+    }
+    // The query, form, header and cookie values, read once and checked.
+    let with_inputs: std.meta.Expr = if rp.spec.len() == 0 { with_json } else {
+        let ireq: std.meta.Expr = std.meta.param(mut b, 0u32)
+        let spec: std.meta.Expr = lit(mut b, std.text.join(rp.spec, "\n"))
+        let got: std.meta.Expr = call(mut b, u.inputs, [], [std.meta.read_arg(ireq), std.meta.read_arg(spec)])
+        let i1: std.meta.Expr = std.meta.local(mut b, "route_in")
+        let failed: std.meta.Expr = call(mut b, u.in_failed, [], [std.meta.read_arg(i1)])
+        let i2: std.meta.Expr = std.meta.local(mut b, "route_in")
+        let reply: std.meta.Expr = call(mut b, u.in_reply, [], [std.meta.read_arg(i2)])
+        let early: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: reply })
+        let unit0: std.meta.Expr = std.meta.unit(mut b)
+        let check: std.meta.Expr = std.meta.if_expr(mut b, failed, early, unit0)
+        let rest: std.meta.Expr = std.meta.block_tail(mut b, [check], with_json)
+        let ity: std.meta.Ty = std.meta.named_ty(mut b, u.inputs_ty)
+        std.meta.let_expr(mut b, "route_in", ity, got, rest)
+    }
     let unit: std.meta.Expr = std.meta.unit(mut b)
-    let inner: std.meta.Expr = if guards.len() == 0 { ret } else {
+    let inner: std.meta.Expr = if guards.len() == 0 { with_inputs } else {
         let cond: std.meta.Expr = guards[0]
         for i in 1..guards.len() { cond = std.meta.bin(mut b, std.meta.BinOp.And, cond, guards[i]) }
-        std.meta.if_expr(mut b, cond, ret, unit)
+        std.meta.if_expr(mut b, cond, with_inputs, unit)
     }
     let body: std.meta.Expr = std.meta.let_expr(mut b, "route_p", params_ty, params, inner)
-    std.meta.if_expr(mut b, hit, body, unit)
+    let unit2: std.meta.Expr = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, hit, body, unit2)
 }
 
 /// For `{T}.route_info`: `if route_hit(req, M, P) { let p = route_params(req, P); if <guards> { return code } }`,
@@ -313,10 +572,10 @@ priv fn emit_info(mut b: std.meta.Builder, u: RUses, params_ty: std.meta.Ty, rp:
     let params: std.meta.Expr = call(mut b, u.route_params, [], [std.meta.read_arg(req2), std.meta.read_arg(pat2)])
     let guards: Vec<std.meta.Expr> = []
     for a in rp.args {
-        if a.kind != ArgKind.U64 && a.kind != ArgKind.I64 { continue }
+        if a.src != Src.Path || (a.kind != ArgKind.U64 && a.kind != ArgKind.I64) { continue }
         let checker: std.meta.Def = if a.kind == ArgKind.U64 { u.p_is_u64 } else { u.p_is_i64 }
         let p: std.meta.Expr = std.meta.local(mut b, "route_p")
-        let key: std.meta.Expr = lit(mut b, a.name)
+        let key: std.meta.Expr = lit(mut b, a.key)
         guards.push(call(mut b, checker, [], [std.meta.read_arg(p), std.meta.read_arg(key)]))
     }
     let v: std.meta.Expr = std.meta.u64_lit(mut b, code)
@@ -368,11 +627,15 @@ priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     // that operation takes the artery.Request; 0 when none would. The Worker's shim asks first,
     // so it hands the module headers and body only when a route can see them.
     let istmts: Vec<std.meta.Expr> = []
+    let needs: Vec<str> = []
     let n: u64 = 0
     for rp in plans {
         n += 1
         let takes: u64 = 0
-        for a in rp.args { if a.kind == ArgKind.Req { takes = 1 } }
+        for a in rp.args { if a.src == Src.Req { takes = 1 } }
+        if takes == 0 && (rp.headers.len() > 0 || rp.body) {
+            needs.push("$n ${if rp.body { "b" } else { "-" }} ${std.text.join(rp.headers, ",")}")
+        }
         istmts.push(emit_info(mut b, u, params_ty, rp, (n << 1) | takes))
     }
     let zero: std.meta.Expr = std.meta.u64_lit(mut b, 0)
@@ -387,7 +650,20 @@ priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         overflow: std.meta.OverflowMode.Default,
         body: ibody,
     }
-    std.meta.items(b, [handle, info_fn])
+    // route_needs: for routes that don't take the request but read headers or the body, one
+    // line each, `<route> <b if the body, else -> <header names, comma-separated>`. The shim
+    // reads it once and hands such a route only those.
+    let ntext: std.meta.Expr = lit(mut b, std.text.join(needs, "\n"))
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let needs_fn = std.meta.Item.Fn {
+        name: "${info.name}.route_needs",
+        params: [],
+        return_type: str_ty,
+        needs: [],
+        overflow: std.meta.OverflowMode.Default,
+        body: ntext,
+    }
+    std.meta.items(b, [handle, info_fn, needs_fn])
 }
 
 @budget(max_steps: 5000000)

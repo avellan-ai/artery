@@ -6,7 +6,7 @@ operations are routes, a layer that implements them, and compile-time HTML templ
 What a Worker reaches (KV, D1, R2, outgoing fetch, variables) is a Blood service too, with a
 host-backed `.Live` layer on the Worker and an in-memory layer for native tests.
 
-Status (2026-12-22): local only (`~/bot/artery`, git, no remote). Everything below was built
+Status (2026-12-22): private GitHub repo `matthewp/artery`. Everything below was built
 and run on homelab2, and a throwaway copy was measured on Cloudflare and then deleted.
 
 ## What works
@@ -16,13 +16,14 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | `@derive(artery.Template)` + `@artery.html("""...""")`: compile-time templates, context escaping, compile errors | ✅ | `artery/template.blood`, `artery/template_scan.blood` |
 | Escaping HTML builder with trailing closures | ✅ | `artery/html.blood` |
 | `@derive(artery.Routes)` on a service: typed path params, 404/405 + `Allow`, HEAD, `artery.Fail` errors | ✅ | `artery/routes.blood`, `artery/router.blood` |
+| Query, form (urlencoded + multipart), header, cookie and JSON parameters by `@artery.from(..)`, 400s | ✅ | `artery/inputs.blood` |
 | Bindings as services: `artery.Kv`, `artery.D1`, `artery.R2`, `artery.Fetch`, `artery.Vars` | ✅ | `artery/bindings.blood`, `artery/d1.blood`, `artery/r2.blood`, `artery/fetch.blood` |
 | Test layers for every binding, bundled as `artery.Testing` | ✅ | same files |
 | Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `artery_host/host.blood`, `js/shim.mjs` |
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
-| 32 native tests, 15 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
+| 47 native tests, 34 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
 ## An app
 
@@ -89,9 +90,11 @@ a table of function pointers could not (`fn(..) needs { S }` is not a type in Bl
   marker traits (`pub trait get {}`); the deriver reads them from each operation's attributes.
 - **Paths:** literal segments, `{name}` for one segment (percent-decoded), and a final
   `{*name}` for the rest of the path.
-- **Parameters, by type:** `str`, `u64`, `i64` come from the path segment of the same name;
+- **Path parameters, by type:** `str`, `u64`, `i64` come from the path segment of the same name;
   `artery.Request` is the request. A typed segment that doesn't parse (`/notes/abc` for
   `id: u64`) doesn't match, so it falls through to later routes and then 404.
+- **Other sources, by attribute** (`artery/inputs.blood`, see "Route parameters" below):
+  `@artery.from(query)`, `form`, `header`, `cookie` and `json`.
 - **Results:** `artery.Response` as is; `artery.SafeHtml` or any template (a `artery.Template` type) as a
   200 HTML page; `str` as 200 text.
 - **Failures:** an operation may declare one failure type that implements `artery.Fail`
@@ -109,14 +112,72 @@ a table of function pointers could not (`fn(..) needs { S }` is not a type in Bl
   - `` `page`'s parameter `n` is a type routes cannot fill: use str, u64 or i64 for a path segment, or artery.Request ``
   - `` `files`'s path "/f/{*rest}/x": {*rest} (the rest of the path) goes last ``
 
+### Route parameters
+
+```blood
+@derive(std.Json)
+pub struct NoteIn { title: str, stars: u64 }
+
+@derive(artery.Routes)
+pub service notes.App {
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>,
+              @artery.from(header) accept_language: Option<str>) -> SearchPage
+
+    @artery.get("/tags")
+    fn tags(@artery.from(query) tag: Vec<str>, @artery.from(query) draft: bool) -> str
+
+    @artery.post("/notes")
+    fn add(@artery.from(form) title: str, @artery.from(form) body: Option<str>) -> artery.Response
+
+    @artery.post("/api/notes")
+    fn add_json(@artery.from(json) note: NoteIn, @artery.from("x-tenant", header) tenant: str) -> str
+
+    @artery.get("/me")
+    fn me(@artery.from(cookie) sid: str) -> str
+}
+```
+
+- **The spelling.** Blood gives a deriver only *one* attribute block per parameter: the one
+  owned by its trait's `attr_owner` (the compiler skips the rest). So `@artery.query` and
+  `@artery.header` can't both reach the Routes derive; one trait, `artery.from`, takes the source
+  as a bare flag (`@artery.from(query)` is `query: true`) and an optional name, written first
+  (`@artery.from("x-tenant", header)`) or as `name:`. A header's default name is the parameter's
+  with `_` as `-`, lower case (`accept_language` is `accept-language`).
+- **Types:** `str`, `u64`, `i64`, `bool`; `Option<T>` when it may be absent; `Vec<T>` for every
+  value of a repeated query key or form field (headers and cookies have one). A `bool` reads
+  `true/false`, `1/0`, `on/off`, `yes/no`, and an empty value (`?draft`, a ticked checkbox) as true;
+  a missing plain `bool` is false. `@artery.from(json)` decodes the body into a `std.Json` type.
+- **Bodies:** form fields from `application/x-www-form-urlencoded` (or no content type) and
+  `multipart/form-data`, whose parts are read as text (a file part's value is its contents,
+  invalid UTF-8 replaced; no streaming, no file names yet). JSON accepts `application/json`,
+  `*+json` or no content type. A route reads its body one way: form fields or one JSON value.
+- **Bad input is a 400** (`artery.BadInput`, an `artery.Fail`): `Bad Request: missing query
+  parameter "q"`, `query parameter "page" must be a whole number, not "two"`, `missing form field
+  "title"`, `invalid JSON body: ..`; a body of the wrong content type is a 415. This happens after
+  the path matched, so a malformed query value never falls through to another route.
+- **Compile errors** (`tests/refusals/from_*.blood`): two sources on one parameter, no source,
+  an unknown one (Blood's own `unknown attribute key querry`), a type it can't fill, a `Vec`
+  header, two parameters reading the same value, a body read twice, `@artery.from` on the
+  `artery.Request`, a header name that isn't a token, a JSON type without `std.Json`.
+- **Generated code:** per route, a spec string (one line per parameter: source, kind, count,
+  name) and one call `artery.inputs(req, spec)` that reads every value once (the query string and
+  form body are split once) and checks it; then infallible getters by index
+  (`artery.Inputs.opt_u64(route_in, 1)`). JSON is `let route_j: T = try { artery.json_body<T>(req)? }
+  catch { e => return artery.fail_response(e) }`.
+- **What crosses to the module:** the derive also writes `{T}.route_needs()`, the header names
+  and body each route reads when it doesn't take `artery.Request`. The shim reads that table once
+  per isolate (export `artery_needs`) and hands such a route only those headers
+  (`request.headers.get` per name) and the body only if it reads one. See "After the parameters".
+
 What the derive writes is deliberately small: per route, `if artery.route_hit(req, M, P) { let
 route_p = artery.route_params(req, P); if <typed guards> { return <op call, converted> } }`, then
 `artery.unmatched(req, table)`. The matching, parsing and 404/405 logic are ordinary functions in
 `artery/router.blood`, tested directly.
 
 Limits: one failure type per operation (catching several needs a destructuring arm per type,
-as pkg/http does; not written yet); no query-string or form parameters by attribute (read them
-from `artery.Request`); no route prefixes or mounting; no reverse URL builders.
+as pkg/http does; not written yet); the 400 text isn't configurable per app yet; no enum
+parameters; no route prefixes or mounting; no reverse URL builders.
 
 ## Templates
 
@@ -442,18 +503,35 @@ and Blood's own routing and text work; `/kv` still pays for every header because
 takes `artery.Request` (for one header). Header and query parameters by attribute would let the
 shim send only the headers a route names.
 
+### After the parameters (2026-12-22, third session)
+
+The bench's `/kv` took the whole `artery.Request` to read one header, so all ~18 crossed. It now
+reads `@artery.from(header) cf_ray: Option<str>`. Measured locally (raw workerd, 18 realistic
+headers, 20,000 keep-alive requests at 8 in flight, CPU from schedstat, three runs) on three
+otherwise identical routes:
+
+| Route | CPU per request |
+|---|---|
+| takes `artery.Request`, reads `cf-ray` | 286-296 µs |
+| `@artery.from(header) cf_ray` | 238-241 µs |
+| reads nothing | 220-224 µs |
+
+So about 50 µs a request saved, which is most of what `/kv` paid over `/hello` for headers on
+Cloudflare; ~19 µs remain (the request written a second time with the named headers, and
+`artery.inputs`). Not re-measured on Cloudflare.
+
 Right after a deploy, about half the requests got Cloudflare's `error code: 1042`/`1104` for
 roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 
 ## Open problems
 
 1. **CPU overhead vs JS** (above): now ~0.1 ms at the median for pure routes and ~0.2 ms for
-   binding routes. Next: header/query parameters by attribute (send only named headers), one
+   binding routes (less for routes that used to take the request for a header). Next: one
    decode for probe and handle, and the JSPI cost of each binding call.
 2. **Templates:** `Option` blocks, other integer widths, generic structs, partial attributes;
    whitespace control (the trailing newline of a template is dropped, inner indentation kept).
-3. **Routing:** several failure types per route; query/form/header parameters by attribute;
-   mounting sub-services; reverse URLs.
+3. **Routing:** several failure types per route; enum parameters; file uploads as bytes with
+   their names; mounting sub-services; reverse URLs.
 4. **D1 fake** has no SQL engine; a real SQLite for native tests would need FFI (pkg/sql?).
 5. **Framework distribution:** apps get copies of `artery`/`artery_host` from a `file:` npm
    dependency. A Git source (`Dep { source: .Git { url, tag, path } }`) would be the Blood way

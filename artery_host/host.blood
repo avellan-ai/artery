@@ -23,6 +23,8 @@ pub extern service artery.host.Sys {
     fn r2_list(binding: [u8], prefix: [u8], cursor: [u8], delimiter: [u8], limit: u32) -> i32 = "artery_r2_list";
     fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
     fn log(level: u32, line: [u8]) = "artery_log";
+    /// Hands the shim a piece of text it asked for (the route table of `artery_needs`).
+    fn give(text: [u8]) = "artery_give";
 }
 
 /// The bytes a call left with the shim, `n` long.
@@ -165,6 +167,12 @@ pub fn artery.host.request(bytes: [u8]) -> artery.Request {
 pub fn artery.host.respond(res: artery.Response) needs { artery.host.Sys } {
     if res.log.len() > 0 { artery.host.Sys.log(1, res.log) }
     artery.host.Sys.respond(res.status.to_u32(), artery.encode_headers(res.headers), res.body.view_of())
+}
+
+/// Hands the shim what each route reads beyond method and URL (`{App}.route_needs()`), for the
+/// generated `artery_needs` export.
+pub fn artery.host.give(text: str) needs { artery.host.Sys } {
+    artery.host.Sys.give(text)
 }
 
 /// A line in the Worker's log.

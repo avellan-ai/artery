@@ -1,0 +1,332 @@
+/// Route parameters that come from the query string, the form body, headers and cookies, as
+/// `@derive(artery.Routes)` reads them:
+///
+///     @artery.get("/search")
+///     fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>,
+///               @artery.from(header) accept_language: Option<str>) -> SearchPage
+///
+/// The derive writes, per route, a spec (one line per such parameter: source, kind, how many,
+/// name) and calls `artery.inputs(req, spec)` once. That finds every value, checks it parses as
+/// its type, and on the first one missing or wrong holds a 400 the route answers instead. The
+/// getters (`str`, `opt_u64`, `strs`, ..) then read value `i` and cannot fail.
+///
+/// Spec lines are `<source><kind><count><name>`: source `q` query, `f` form, `h` header, `c`
+/// cookie; kind `s` str, `u` u64, `i` i64, `b` bool; count `1` required, `?` optional, `*`
+/// every value (repeated keys, `Vec<T>`).
+namespace artery
+
+/// What a parameter attribute says: where the value comes from, and (optionally) its name
+/// there when that isn't the parameter's name. `@artery.from(query)`, `@artery.from(header)`
+/// (an `accept_language` parameter reads the `accept-language` header),
+/// `@artery.from("x-tenant", header)` or `@artery.from(header, name: "x-tenant")`.
+pub struct artery.FromAttrs {
+    pub name: str = ""
+    pub path: bool = false
+    pub query: bool = false
+    pub form: bool = false
+    pub header: bool = false
+    pub cookie: bool = false
+    pub json: bool = false
+}
+
+/// `@artery.from(query)`, `form`, `header`, `cookie`, `json` or `path` on a parameter of a
+/// `@derive(artery.Routes)` operation. Never derived itself.
+@deriver(artery.derive_from_attr, attrs: artery.FromAttrs)
+pub trait from {}
+
+@budget(max_steps: 1000)
+pub fn artery.derive_from_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@artery.from(..)` marks where a route parameter comes from, on an operation of a `@derive(artery.Routes)` service: it isn't derived" }
+}
+
+/// Why a request's parameters were refused: a missing or malformed value, a body that isn't
+/// the form or JSON the route reads. Answered as `status` (400, or 415 for a body of the wrong
+/// type) with `message`.
+pub struct artery.BadInput {
+    pub status: u16 = 400
+    pub message: str
+}
+
+impl artery.Fail for artery.BadInput {
+    fn response(e: Self) -> artery.Response {
+        artery.Response.text(e.status, "Bad Request: ${e.message}\n")
+    }
+}
+
+/// The parameters of one request for one route: `values[i]` holds every value spec line `i`
+/// found (empty when there was none), checked against its kind.
+pub struct artery.Inputs {
+    priv values: Vec<Vec<str>>
+    priv bad: Option<artery.BadInput> = .None
+}
+
+/// Whether a value was refused; the route answers `reply` then.
+pub fn artery.Inputs.failed(i: artery.Inputs) -> bool {
+    i.bad is .Some(_)
+}
+
+/// The 400 (or 415) for the value that was refused.
+pub fn artery.Inputs.reply(i: artery.Inputs) -> artery.Response {
+    match i.bad {
+        .Some(e) => artery.Fail.response(e.clone()),
+        .None => artery.Response.text(400, "Bad Request\n"),
+    }
+}
+
+/// What a source is called in a message.
+priv fn source_word(src: u8) -> str {
+    if src == 'q' { "query parameter" }
+    else if src == 'f' { "form field" }
+    else if src == 'h' { "header" }
+    else { "cookie" }
+}
+
+/// Every value of `name` among urlencoded `pairs` text (`a=1&b=2&a=3`), decoded.
+priv fn all_params(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() == 0 { return out }
+    for pair in text.split("&") {
+        if pair.len() == 0 { continue }
+        let eq: u64 = pair.find("=") ?? pair.len()
+        if artery.url_decode(pair[0..eq].clone(), true) != name { continue }
+        out.push(if eq < pair.len() { artery.url_decode(pair[eq + 1..].clone(), true) } else { "" })
+    }
+    out
+}
+
+/// The `name` cookie in a `Cookie` header (`a=1; sid="tok"`), quotes dropped and percent-decoded.
+pub fn artery.cookie_value(header: str, name: str) -> Option<str> {
+    for part in header.split(";") {
+        let p: str = part.trim()
+        let eq: u64 = p.find("=") ?? p.len()
+        if eq >= p.len() || p[0..eq].trim() != name { continue }
+        let v: str = p[eq + 1..].trim()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
+        return .Some(artery.url_decode(v, false))
+    }
+    .None
+}
+
+/// A header parameter's value: the parameter's name with `_` as `-` (`accept_language` is
+/// `accept-language`), in lower case.
+pub fn artery.header_param_name(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        if c == '_' { out.push_byte('-') }
+        else if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) }
+        else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+/// The part of a header value after `key=` (`boundary=xyz` in a content type), unquoted.
+priv fn header_param(value: str, key: str) -> str {
+    for part in value.split(";") {
+        let p: str = part.trim()
+        let eq: u64 = p.find("=") ?? p.len()
+        if eq >= p.len() { continue }
+        let k: str = p[0..eq].trim()
+        if !(k.len() == key.len() && std.bytes.eq_ignore_ascii_case(k, 0, k.len(), key)) { continue }
+        let v: str = p[eq + 1..].trim()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { return v[1..v.len() - 1].clone() }
+        return v
+    }
+    ""
+}
+
+/// The media type of a content type, lower case, without parameters.
+priv fn media_type(content_type: str) -> str {
+    let semi: u64 = content_type.find(";") ?? content_type.len()
+    artery.header_param_name(content_type[0..semi].trim())
+}
+
+/// The fields of a form body as `(name, value)` pairs: `application/x-www-form-urlencoded`
+/// (also a body without a content type) or `multipart/form-data`, whose parts are taken as
+/// text (a file part's value is its contents, invalid UTF-8 replaced). Fails for any other
+/// content type.
+pub fn artery.form_fields(req: artery.Request) -> Vec<(str, str)> fails { artery.BadInput } {
+    let ct: str = req.header("content-type") ?? ""
+    let mt: str = media_type(ct)
+    let text: str = req.text()
+    let out: Vec<(str, str)> = []
+    if mt == "" || mt == "application/x-www-form-urlencoded" {
+        if text.len() == 0 { return out }
+        for pair in text.split("&") {
+            if pair.len() == 0 { continue }
+            let eq: u64 = pair.find("=") ?? pair.len()
+            let k: str = artery.url_decode(pair[0..eq].clone(), true)
+            out.push((k, if eq < pair.len() { artery.url_decode(pair[eq + 1..].clone(), true) } else { "" }))
+        }
+        return out
+    }
+    if mt == "multipart/form-data" {
+        let boundary: str = header_param(ct, "boundary")
+        if boundary.len() == 0 { fail artery.BadInput { message: "a multipart/form-data body without a boundary" } }
+        return multipart_fields(text, boundary)?
+    }
+    if text.len() == 0 { return out }
+    fail artery.BadInput { status: 415, message: "expected a form body (application/x-www-form-urlencoded or multipart/form-data), got $mt" }
+}
+
+/// The named parts of a multipart body: each part is `--boundary`, header lines, a blank line,
+/// then the value up to the next `\r\n--boundary`.
+priv fn multipart_fields(text: str, boundary: str) -> Vec<(str, str)> fails { artery.BadInput } {
+    let out: Vec<(str, str)> = []
+    let delim: str = "--$boundary"
+    let at: u64 = text.find(delim) ?? fail artery.BadInput { message: "a multipart body without its boundary" }
+    loop {
+        at += delim.len()
+        if text[at..].starts_with("--") { break }
+        let head_start: u64 = text.find_from("\r\n", at) ?? fail artery.BadInput { message: "a malformed multipart body" }
+        let head_end: u64 = text.find_from("\r\n\r\n", head_start) ?? fail artery.BadInput { message: "a malformed multipart part" }
+        let next: u64 = text.find_from("\r\n$delim", head_end + 4) ?? fail artery.BadInput { message: "a multipart body that isn't closed" }
+        let name: str = ""
+        let head: str = text[head_start + 2..head_end].clone()
+        for line in head.split("\r\n") {
+            let colon: u64 = line.find(":") ?? line.len()
+            if colon >= line.len() { continue }
+            let k: str = line[0..colon].trim()
+            if k.len() == 19 && std.bytes.eq_ignore_ascii_case(k, 0, 19, "content-disposition") {
+                name = header_param(line[colon + 1..].clone(), "name")
+            }
+        }
+        if name.len() > 0 { out.push((name, text[head_end + 4..next].clone())) }
+        at = next + 2
+    }
+    out
+}
+
+/// Whether `v` reads as a boolean: `true`/`false`, `1`/`0`, `on`/`off`, `yes`/`no` in any
+/// case, and empty (`?draft`, a checkbox) as true.
+priv fn parse_bool(v: str) -> Option<bool> {
+    let l: str = artery.header_param_name(v)
+    if l == "" || l == "true" || l == "1" || l == "on" || l == "yes" { return .Some(true) }
+    if l == "false" || l == "0" || l == "off" || l == "no" { return .Some(false) }
+    .None
+}
+
+// The router's parsers, under names the getters below don't shadow.
+priv fn num_u64(v: str) -> Option<u64> { opt_u64(v) }
+
+priv fn kind_ok(kind: u8, v: str) -> bool {
+    if kind == 'u' { return num_u64(v) is .Some(_) }
+    if kind == 'i' { return parse_i64(v) is .Some(_) }
+    if kind == 'b' { return parse_bool(v) is .Some(_) }
+    true
+}
+
+priv fn kind_words(kind: u8) -> str {
+    if kind == 'u' { "a whole number" }
+    else if kind == 'i' { "a whole number (optionally negative)" }
+    else { "true or false" }
+}
+
+/// Reads the parameters `spec` names from `req` (see the namespace doc).
+pub fn artery.inputs(req: artery.Request, spec: str) -> artery.Inputs {
+    let values: Vec<Vec<str>> = []
+    let query: str = ""
+    let query_read: bool = false
+    let form: Vec<(str, str)> = []
+    let form_read: bool = false
+    let bad: Option<artery.BadInput> = .None
+    for line in spec.split("\n") {
+        if line.len() < 4 { continue }
+        let src: u8 = line.byte(0)
+        let kind: u8 = line.byte(1)
+        let count: u8 = line.byte(2)
+        let name: str = line[3..].clone()
+        let got: Vec<str> = []
+        if src == 'q' {
+            if !query_read { query = req.query_string(); query_read = true }
+            got = all_params(query, name)
+        } else if src == 'f' {
+            if !form_read {
+                form_read = true
+                form = try { artery.form_fields(req)? } catch {
+                    e => {
+                        if bad is .None { bad = .Some(e) }
+                        []
+                    },
+                }
+            }
+            for kv in form { if kv.0 == name { got.push(kv.1.clone()) } }
+        } else if src == 'h' {
+            if req.header(name) is .Some(v) { got.push(v) }
+        } else {
+            if req.header("cookie") is .Some(h) {
+                if artery.cookie_value(h, name) is .Some(v) { got.push(v) }
+            }
+        }
+        if bad is .None {
+            if got.len() == 0 && count == '1' && kind != 'b' {
+                bad = .Some(artery.BadInput { message: "missing ${source_word(src)} \"$name\"" })
+            }
+            for v in got {
+                if bad is .None && !kind_ok(kind, v) {
+                    bad = .Some(artery.BadInput { message: "${source_word(src)} \"$name\" must be ${kind_words(kind)}, not \"$v\"" })
+                }
+            }
+        }
+        values.push(got)
+    }
+    artery.Inputs { values, bad }
+}
+
+priv fn first(i: artery.Inputs, at: u64) -> Option<str> {
+    if at >= i.values.len() || i.values[at].len() == 0 { return .None }
+    .Some(i.values[at][0].clone())
+}
+
+pub fn artery.Inputs.str(i: artery.Inputs, at: u64) -> str { first(i, at) ?? "" }
+pub fn artery.Inputs.opt_str(i: artery.Inputs, at: u64) -> Option<str> { first(i, at) }
+pub fn artery.Inputs.strs(i: artery.Inputs, at: u64) -> Vec<str> {
+    if at >= i.values.len() { return [] }
+    i.values[at].clone()
+}
+
+pub fn artery.Inputs.u64(i: artery.Inputs, at: u64) -> u64 { num_u64(first(i, at) ?? "") ?? 0 }
+pub fn artery.Inputs.opt_u64(i: artery.Inputs, at: u64) -> Option<u64> {
+    match first(i, at) { .Some(v) => num_u64(v), .None => .None }
+}
+pub fn artery.Inputs.u64s(i: artery.Inputs, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in i.strs(at) { out.push(num_u64(v) ?? 0) }
+    out
+}
+
+pub fn artery.Inputs.i64(i: artery.Inputs, at: u64) -> i64 { parse_i64(first(i, at) ?? "") ?? 0 }
+pub fn artery.Inputs.opt_i64(i: artery.Inputs, at: u64) -> Option<i64> {
+    match first(i, at) { .Some(v) => parse_i64(v), .None => .None }
+}
+pub fn artery.Inputs.i64s(i: artery.Inputs, at: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for v in i.strs(at) { out.push(parse_i64(v) ?? 0) }
+    out
+}
+
+/// A `bool` parameter: false when it is absent (like an unticked checkbox).
+pub fn artery.Inputs.bool(i: artery.Inputs, at: u64) -> bool {
+    match first(i, at) { .Some(v) => parse_bool(v) ?? false, .None => false }
+}
+pub fn artery.Inputs.opt_bool(i: artery.Inputs, at: u64) -> Option<bool> {
+    match first(i, at) { .Some(v) => parse_bool(v), .None => .None }
+}
+pub fn artery.Inputs.bools(i: artery.Inputs, at: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for v in i.strs(at) { out.push(parse_bool(v) ?? false) }
+    out
+}
+
+/// The body as JSON, decoded into `T` (a `@derive(std.Json)` type), for a
+/// `@artery.from(json)` parameter.
+pub fn artery.json_body<T: std.Json>(req: artery.Request) -> T fails { artery.BadInput } {
+    let ct: str = media_type(req.header("content-type") ?? "")
+    if ct != "" && ct != "application/json" && !ct.ends_with("+json") {
+        fail artery.BadInput { status: 415, message: "expected a JSON body (application/json), got $ct" }
+    }
+    if req.body.len() == 0 { fail artery.BadInput { message: "missing JSON body" } }
+    try { std.json.decode_bytes<T>(req.body)? } catch {
+        e => fail artery.BadInput { message: "invalid JSON body: ${e.format_in(req.body)}" },
+    }
+}

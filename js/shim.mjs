@@ -187,7 +187,7 @@ export function blood(module, options = {}) {
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, pending: null, out: null, warming: false, sync: false, io: 0 };
+    const ctx = { env: null, pending: null, out: null, warming: false, sync: false, io: 0, given: "" };
     let inst;
     // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
     // anything, so the request can be run again under JSPI without having started any I/O.
@@ -355,11 +355,31 @@ export function blood(module, options = {}) {
         ctx.out = { status, headers, r2, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
       },
       artery_log: (level, p, n) => { if (!ctx.warming) (level ? console.error : console.log)(text(p, n)); },
+      artery_give: (p, n) => { ctx.given = text(p, n); },
     }};
     inst = new WebAssembly.Instance(module, imports);
     inst.exports.__wasm_call_ctors?.();
     const ex = inst.exports;
+    if (needs === null) needs = readNeeds(ex, ctx);
     return { inst, ctx, handle: WebAssembly.promising(ex.artery_handle), sync: ex.artery_handle, route: ex.artery_route ?? null };
+  }
+
+  // What each route reads beyond method and URL when it doesn't take the whole request, from
+  // the module's artery_needs (the Routes derive's route_needs): route number -> { headers:
+  // names, body: bool }. Read once, from the first instance.
+  let needs = null;
+  function readNeeds(ex, ctx) {
+    const out = new Map();
+    if (typeof ex.artery_needs !== "function") return out;
+    ctx.given = "";
+    ex.artery_needs();
+    for (const line of ctx.given.split("\n")) {
+      const [n, body, names] = line.split(" ");
+      if (!n) continue;
+      out.set(Number(n), { body: body === "b", headers: names ? names.split(",") : NO_HEADERS });
+    }
+    ctx.given = "";
+    return out;
   }
 
   // Blood leaves its last trap at __blood_last_trap_ptr():
@@ -403,7 +423,25 @@ export function blood(module, options = {}) {
       }
       route = info >>> 1;
       wants = (info & 1) === 1;
-      if (wants) ex.blood_free(p, size);
+      const need = wants ? null : needs.get(route);
+      if (wants || need) {
+        ex.blood_free(p, size);
+        let headers = request.headers, body = EMPTY;
+        if (need) {
+          // Only the headers the route's parameters name (a Cloudflare request has ~18).
+          headers = [];
+          for (const name of need.headers) {
+            const v = request.headers.get(name);
+            if (v !== null) headers.push([name, v]);
+          }
+        }
+        if (wants || need.body) {
+          if (state.body === null) state.body = request.body === null ? EMPTY : new Uint8Array(await request.arrayBuffer());
+          body = state.body;
+        }
+        [p, size, used] = writeRequest(ex, method, url, headers, body);
+      }
+      wants = false;
     }
     if (wants) {
       if (state.body === null) state.body = request.body === null ? EMPTY : new Uint8Array(await request.arrayBuffer());

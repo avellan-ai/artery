@@ -315,7 +315,11 @@ pub fn artery_object(req: [u8]) -> u32 {
     let call: artery.host.ObjectCall = artery.host.object_call(req)
 ${c.objectClasses.map((o) => `    if call.object.binding == "${o.binding}" {
         provide { artery.host.Worker, ${live}${c.objectClasses.filter((x) => x !== o).map((x) => `${x.service}.Stub, `).join("")}${o.layer} } {
-            try { artery.host.object_reply(${o.service}.dispatch(call.object, call.op, call.args)?) } catch { e => artery.host.object_fail(e) }
+            try {
+                artery.host.object_reply(if call.op == "on_bytes" {
+                    ${o.service}.dispatch_bytes(call.object, artery.Socket { id: call.args.clone() }, call.data)?
+                } else { ${o.service}.dispatch(call.object, call.op, call.args)? })
+            } catch { e => artery.host.object_fail(e) }
         }
         return 0
     }

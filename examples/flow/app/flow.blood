@@ -1,9 +1,9 @@
-/// artery-stream: answers sent piece by piece, some of them another server's, still arriving.
+/// artery-flow: answers sent piece by piece, some of them another server's, still arriving.
 /// The variable MODEL is that server's URL (check.mjs runs a stand-in for one).
-namespace stream
+namespace flow
 
 @derive(artery.Routes)
-pub service stream.App {
+pub service flow.App {
     @artery.get("/hello")
     fn hello() -> str
 
@@ -34,9 +34,16 @@ pub service stream.App {
     /// The model's answer to `path`, handed on.
     @artery.get("/pass/{*path}")
     fn pass(path: str) -> artery.Response fails { artery.BindingError }
+
+    /// WebSockets to the wire or the echo of that name.
+    @artery.get("/wires/{name}")
+    fn wire(name: str) -> artery.Response
+
+    @artery.get("/echoes/{name}")
+    fn echo(name: str) -> artery.Response
 }
 
-pub layer stream.App.Live: stream.App needs { artery.Streams, artery.Fetch, artery.Vars, artery.RequestData } {
+pub layer flow.App.Live: flow.App needs { artery.Streams, artery.Fetch, artery.Vars, artery.RequestData } {
     fn hello() -> str { "hello\n" }
 
     fn ticks(n: u64, ms: u64, req: artery.Request) -> artery.Response fails { artery.BindingError } {
@@ -90,6 +97,10 @@ pub layer stream.App.Live: stream.App needs { artery.Streams, artery.Fetch, arte
     fn pass(path: str) -> artery.Response fails { artery.BindingError } {
         ask(path)?.pass_on()?
     }
+
+    fn wire(name: str) -> artery.Response { artery.websocket(flow.Wire.named(name)) }
+
+    fn echo(name: str) -> artery.Response { artery.websocket(flow.Echo.named(name)) }
 }
 
 priv fn ask(path: str) -> artery.Incoming needs { artery.Fetch, artery.Vars } fails { artery.BindingError } {

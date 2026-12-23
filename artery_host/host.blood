@@ -56,6 +56,7 @@ pub extern service artery.host.Sys {
     fn st_alarm_delete(who: [u8]) -> i32 = "artery_st_alarm_delete";
     /// The object's WebSockets (hibernatable: kept by the runtime, tagged with their ids).
     fn ws_send(who: [u8], socket: [u8], text: [u8]) -> i32 = "artery_ws_send";
+    fn ws_send_bytes(who: [u8], socket: [u8], data: [u8]) -> i32 = "artery_ws_send_bytes";
     fn ws_list(who: [u8]) -> i32 = "artery_ws_list";
     fn ws_close(who: [u8], socket: [u8], code: u32, reason: [u8]) -> i32 = "artery_ws_close";
     /// The answer to a Durable Object call: `ok` 1 with the result's JSON, 0 with the reason.
@@ -326,6 +327,10 @@ pub layer artery.Sockets.Live: artery.Sockets needs { artery.host.Sys } {
         let n: i32 = artery.host.Sys.ws_send(who(obj), socket.id, text)
         if n < 0 { fail failed(obj.binding, n) }
     }
+    fn send_bytes(obj: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.ws_send_bytes(who(obj), socket.id, data)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
     fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError } {
         let n: i32 = artery.host.Sys.ws_list(who(obj))
         if n < 0 { fail failed(obj.binding, n) }
@@ -342,14 +347,17 @@ pub layer artery.Sockets.Live: artery.Sockets needs { artery.host.Sys } {
 }
 
 /// A call the shim hands a Durable Object's entry (`artery_object`): which object, the
-/// operation, and its arguments.
+/// operation, and its arguments. For `on_bytes`, `args` is the socket's id and `data` the
+/// binary message.
 pub struct artery.host.ObjectCall {
     pub object: artery.Durable
     pub op: str
     pub args: str
+    pub data: Vec<u8> = []
 }
 
-/// The call in `bytes`: binding, name, id, op and args, each u32 length + UTF-8.
+/// The call in `bytes`: binding, name, id, op and args, each u32 length + UTF-8, then, for
+/// `on_bytes`, the message to the end.
 pub fn artery.host.object_call(bytes: [u8]) -> artery.host.ObjectCall {
     let at: u64 = 0
     try {
@@ -358,7 +366,7 @@ pub fn artery.host.object_call(bytes: [u8]) -> artery.host.ObjectCall {
         let id: str = artery.wire_str(bytes, mut at)?
         let op: str = artery.wire_str(bytes, mut at)?
         let args: str = artery.wire_str(bytes, mut at)?
-        artery.host.ObjectCall { object: artery.Durable { binding, name, id }, op, args }
+        artery.host.ObjectCall { object: artery.Durable { binding, name, id }, op, args, data: bytes[at..bytes.len()].to_vec() }
     } catch {
         std.Malformed { .. } => artery.host.ObjectCall { object: artery.Durable { binding: "" }, op: "", args: "" },
     }

@@ -1,0 +1,7 @@
+/// expect: declare it `fn on_bytes(obj: artery.Durable, socket: artery.Socket, data: [u8]) fails
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn on_bytes(room: artery.Durable, socket: artery.Socket, data: str) fails { artery.BindingError };
+}

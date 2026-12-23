@@ -1,0 +1,5 @@
+/// artery-flow: answers sent piece by piece.
+Package {
+    name: "flow"
+    deps: [Dep { name: "artery" }]
+}

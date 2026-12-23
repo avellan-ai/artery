@@ -1,11 +1,11 @@
-namespace stream
+namespace flow
 
-priv fn get(path: str) -> artery.Response needs { stream.App, artery.RequestData } {
-    stream.App.handle(artery.Request.of("GET", path))
+priv fn get(path: str) -> artery.Response needs { flow.App, artery.RequestData } {
+    flow.App.handle(artery.Request.of("GET", path))
 }
 
 test "streamed routes read as whole answers in tests" {
-    provide { artery.Testing, stream.App.Live } {
+    provide { artery.Testing, flow.App.Live } {
         assert get("/ticks/2/200").text_body() == "0 -\n1 -\n"
         assert get("/events/1/200").text_body() == "event: tick\nid: 0\ndata: 0\n\n"
         assert get("/big/1").body.len() == 1048576
@@ -15,7 +15,7 @@ test "streamed routes read as whole answers in tests" {
 }
 
 test "a model's answer is relayed piece by piece, or passed on whole" {
-    provide { artery.Testing, stream.App.Live } {
+    provide { artery.Testing, flow.App.Live } {
         let head: artery.Headers = artery.Headers.new()
         head.set("x-model", "m1")
         artery.FetchControl.reply_in_pieces("http://model.invalid/say", artery.Response { status: 201, headers: head }, ["Hel", "lo"])
@@ -25,5 +25,17 @@ test "a model's answer is relayed piece by piece, or passed on whole" {
         let passed = get("/pass/say")
         assert passed.status == 201 && passed.text_body() == "Hello" && passed.headers.get("x-model") == .Some("m1")
         assert get("/pass/other").status == 500
+    }
+}
+
+test "a wire sends bytes to everyone and text back" {
+    provide { artery.Testing, flow.Wire.Live } {
+        let wire = flow.Wire.named("w")
+        let a = artery.SocketsControl.open(wire)
+        let b = artery.SocketsControl.open(wire)
+        flow.Wire.on_bytes(wire, a, [0, 255, 128])?
+        assert artery.SocketsControl.sent_bytes(b) == [[0u8, 255u8, 128u8]]
+        flow.Wire.on_message(wire, a, "hi")?
+        assert artery.SocketsControl.sent(a) == ["hi"] && artery.SocketsControl.sent(b).len() == 0
     }
 }

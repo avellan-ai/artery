@@ -1,0 +1,31 @@
+/// Rooms whose WebSockets carry bytes.
+namespace flow
+
+/// Text goes back to who sent it, bytes go to everyone.
+@derive(artery.DurableObject) @artery.binding("WIRES")
+pub service flow.Wire {
+    fn on_message(wire: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn on_bytes(wire: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError };
+}
+
+pub layer flow.Wire.Live: flow.Wire needs { artery.Sockets } {
+    fn on_message(wire: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        wire.send(socket, text)?
+    }
+    fn on_bytes(wire: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError } {
+        let _ = socket
+        wire.broadcast_bytes(data)?
+    }
+}
+
+/// A class that only takes text: a binary message reaches it as text.
+@derive(artery.DurableObject) @artery.binding("ECHOES")
+pub service flow.Echo {
+    fn on_message(echo: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+}
+
+pub layer flow.Echo.Live: flow.Echo needs { artery.Sockets } {
+    fn on_message(echo: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        echo.send(socket, text)?
+    }
+}

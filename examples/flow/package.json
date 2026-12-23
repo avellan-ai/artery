@@ -1,5 +1,5 @@
 {
-	"name": "artery-stream",
+	"name": "artery-flow",
 	"private": true,
 	"type": "module",
 	"scripts": {
@@ -9,9 +9,9 @@
 		"deploy": "artery deploy"
 	},
 	"artery": {
-		"package": "stream",
-		"app": "stream.App",
-		"layer": "stream.App.Live"
+		"package": "flow",
+		"app": "flow.App",
+		"layer": "flow.App.Live"
 	},
 	"devDependencies": {
 		"artery": "file:../..",

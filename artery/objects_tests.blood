@@ -121,3 +121,46 @@ test "the stub sends a call as JSON and decodes the answer" {
         assert alarm
     }
 }
+
+@derive(artery.DurableObject) @artery.binding("PADS")
+pub service artery.ObPad {
+    fn on_bytes(pad: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError };
+}
+
+/// Sends each binary message back to who sent it, and its first byte to everyone.
+pub layer artery.ObPad.Live: artery.ObPad needs { artery.Sockets } {
+    fn on_bytes(pad: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError } {
+        if data.len() == 0 { fail artery.BindingError { binding: "PADS", reason: "nothing in it" } }
+        pad.send_bytes(socket, data)?
+        pad.broadcast_bytes(data[0..1])?
+    }
+}
+
+test "sockets: binary messages, both ways, every byte kept" {
+    provide { artery.Testing, artery.ObPad.Live } {
+        let pad = artery.ObPad.named("p")
+        let a = artery.SocketsControl.open(pad)
+        let b = artery.SocketsControl.open(pad)
+        let all: Vec<u8> = []
+        for i in 0..256 { all.push(i.to_u8()) }
+        assert artery.ObPad.dispatch_bytes(pad, a, all)? == ""
+        assert artery.SocketsControl.sent_bytes(a) == [all.clone(), [0u8]]
+        assert artery.SocketsControl.sent_bytes(b) == [[0u8]]
+        assert artery.SocketsControl.sent(a).len() == 0
+        let why: str = try { artery.ObPad.dispatch_bytes(pad, a, [])? } catch { artery.BindingError { reason, .. } => reason }
+        assert why == "nothing in it"
+        pad.close(b, 1000, "")?
+        let gone: str = try {
+            pad.send_bytes(b, all)?
+            ""
+        } catch { artery.BindingError { reason, .. } => reason }
+        assert gone == "socket socket-2 isn't open on this object"
+    }
+}
+
+test "a class without on_bytes says so, for the shim to use on_message" {
+    provide { artery.Testing, artery.ObRoom.Live } {
+        let why: str = try { artery.ObRoom.dispatch_bytes(artery.ObRoom.named("lobby"), artery.Socket { id: "s" }, [])? } catch { artery.BindingError { reason, .. } => reason }
+        assert why == "no operation `on_bytes`"
+    }
+}

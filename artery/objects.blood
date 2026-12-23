@@ -23,8 +23,8 @@
 /// a `std.Json` type (str, numbers, bool, Vec, Option, `@derive(std.Json)` structs).
 ///
 /// The derive writes `Room.named(name)` and `Room.id(hex)` (which object), `Room.Stub`, and
-/// `Room.dispatch(room, op, args)`, which the generated Durable Object entry calls. Every
-/// operation fails with `artery.BindingError`: the call can always fail on the way.
+/// `Room.dispatch(room, op, args)` and `Room.dispatch_bytes(room, socket, data)`, which the
+/// generated Durable Object entry calls. Every operation fails with `artery.BindingError`: the call can always fail on the way.
 ///
 /// Inside the object, its storage is reached through `artery.Storage`, written as methods on
 /// the object: `room.get(key)`, `room.put(key, value)`, `room.delete(key)`, `room.list(..)`,
@@ -55,9 +55,9 @@ pub fn artery.Durable.key(o: artery.Durable) -> str {
 @deriver(
     artery.derive_object,
     attr_owner: artery.binding,
-    outputs: ["layer {T}.Stub", "fn {T}.named", "fn {T}.id", "fn {T}.dispatch"],
+    outputs: ["layer {T}.Stub", "fn {T}.named", "fn {T}.id", "fn {T}.dispatch", "fn {T}.dispatch_bytes"],
     uses: [
-        artery.binding, artery.Durable, artery.ObjectHost, artery.BindingError,
+        artery.binding, artery.Durable, artery.Socket, artery.ObjectHost, artery.BindingError,
         artery.object_check, artery.object_result, artery.object_arg, artery.object_join, artery.object_arg_at,
         artery.object_no_op, artery.object_runtime_only, artery.durable_named, artery.durable_id,
     ],
@@ -349,8 +349,9 @@ pub struct artery.Socket {
 
 /// The response a Worker route answers with to connect a WebSocket upgrade request to `room`:
 /// the shim hands the request to the object, which accepts the socket and answers 101. The
-/// class's `on_connect`, `on_message` and `on_close` operations, when it declares them, run
-/// for it. A request that isn't a WebSocket upgrade gets a 426.
+/// class's `on_connect`, `on_message`, `on_bytes` and `on_close` operations, when it declares
+/// them, run for it. A binary message goes to `on_bytes`, as it came; a class without one gets
+/// it in `on_message`, read as UTF-8. A request that isn't a WebSocket upgrade gets a 426.
 pub fn artery.websocket(room: artery.Durable) -> artery.Response {
     let res: artery.Response = artery.Response.text(200, "")
     res.headers.set("x-artery-ws-binding", room.binding)
@@ -362,12 +363,17 @@ pub fn artery.websocket(room: artery.Durable) -> artery.Response {
 /// The object's open sockets: send to them, list them, close them. Only inside the object.
 pub service artery.Sockets {
     fn send(obj: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn send_bytes(obj: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError };
     fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError };
     fn close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
 }
 
 pub fn artery.Durable.send(o: artery.Durable, socket: artery.Socket, text: str) needs { artery.Sockets } fails { artery.BindingError } {
     artery.Sockets.send(o, socket, text)?
+}
+/// `data` as one binary message.
+pub fn artery.Durable.send_bytes(o: artery.Durable, socket: artery.Socket, data: [u8]) needs { artery.Sockets } fails { artery.BindingError } {
+    artery.Sockets.send_bytes(o, socket, data)?
 }
 pub fn artery.Durable.sockets(o: artery.Durable) -> Vec<artery.Socket> needs { artery.Sockets } fails { artery.BindingError } {
     artery.Sockets.sockets(o)?
@@ -379,25 +385,36 @@ pub fn artery.Durable.close(o: artery.Durable, socket: artery.Socket, code: u64,
 pub fn artery.Durable.broadcast(o: artery.Durable, text: str) needs { artery.Sockets } fails { artery.BindingError } {
     for sk in artery.Sockets.sockets(o)? { artery.Sockets.send(o, sk, text)? }
 }
+/// `data` to every open socket, as one binary message each.
+pub fn artery.Durable.broadcast_bytes(o: artery.Durable, data: [u8]) needs { artery.Sockets } fails { artery.BindingError } {
+    for sk in artery.Sockets.sockets(o)? { artery.Sockets.send_bytes(o, sk, data)? }
+}
 
 /// Lets a test stand in for clients: open a socket on an object (then call the class's
-/// `on_message` with it), and read what the object sent and whether it closed it.
+/// `on_message` or `on_bytes` with it), and read what the object sent, text and binary
+/// messages apart, and whether it closed it.
 pub service artery.SocketsControl {
     fn open(obj: artery.Durable) -> artery.Socket;
     fn sent(socket: artery.Socket) -> Vec<str>;
+    fn sent_bytes(socket: artery.Socket) -> Vec<Vec<u8>>;
     fn is_open(socket: artery.Socket) -> bool;
 }
 
 priv struct SocketsState {
     open: Map<str, Vec<str>>
     sent: Map<str, Vec<str>>
+    sent_bytes: Map<str, Vec<Vec<u8>>>
     next: u64
+}
+
+priv fn not_open(obj: artery.Durable, socket: artery.Socket) -> artery.BindingError {
+    artery.BindingError { binding: obj.binding.clone(), reason: "socket ${socket.id} isn't open on this object" }
 }
 
 /// Sockets in memory, for tests (in `artery.Testing`).
 pub layer artery.Sockets.Memory: artery.Sockets, artery.SocketsControl {
     let state: std.sync.Shared<std.sync.Mutex<SocketsState>> =
-        std.sync.Shared.new_mutex<SocketsState>(SocketsState { open: Map.new(), sent: Map.new(), next: 0 })
+        std.sync.Shared.new_mutex<SocketsState>(SocketsState { open: Map.new(), sent: Map.new(), sent_bytes: Map.new(), next: 0 })
     fn send(obj: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
         let ok: bool = false
         std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
@@ -408,7 +425,19 @@ pub layer artery.Sockets.Memory: artery.Sockets, artery.SocketsControl {
                 st.sent.insert(socket.id.clone(), got)
             }
         }
-        if !ok { fail artery.BindingError { binding: obj.binding.clone(), reason: "socket ${socket.id} isn't open on this object" } }
+        if !ok { fail not_open(obj, socket) }
+    }
+    fn send_bytes(obj: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError } {
+        let ok: bool = false
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            ok = (st.open.lookup(obj.key()) ?? []).contains(socket.id)
+            if ok {
+                let got: Vec<Vec<u8>> = st.sent_bytes.lookup(socket.id) ?? []
+                got.push(data.to_vec())
+                st.sent_bytes.insert(socket.id.clone(), got)
+            }
+        }
+        if !ok { fail not_open(obj, socket) }
     }
     fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError } {
         let out: Vec<artery.Socket> = []
@@ -442,6 +471,11 @@ pub layer artery.Sockets.Memory: artery.Sockets, artery.SocketsControl {
         std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st => out = st.sent.lookup(socket.id) ?? [] }
         out
     }
+    fn sent_bytes(socket: artery.Socket) -> Vec<Vec<u8>> {
+        let out: Vec<Vec<u8>> = []
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st => out = st.sent_bytes.lookup(socket.id) ?? [] }
+        out
+    }
     fn is_open(socket: artery.Socket) -> bool {
         let found: bool = false
         std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
@@ -455,6 +489,7 @@ pub layer artery.Sockets.Memory: artery.Sockets, artery.SocketsControl {
 
 priv struct OUses {
     durable: std.meta.Def
+    socket: std.meta.Def
     host: std.meta.Def
     check: std.meta.Def
     result: std.meta.Def
@@ -477,7 +512,7 @@ priv fn is_unit(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
 
 priv fn check_op(s: std.meta.Schema, target: str, op: std.meta.OpSig) fails { std.meta.Refused } {
     let name: str = op.sig.name.clone()
-    if name == "named" || name == "id" || name == "dispatch" || name == "key" {
+    if name == "named" || name == "id" || name == "dispatch" || name == "dispatch_bytes" || name == "key" {
         fail orefuse("`$target.$name` would collide with the derived `$target.$name`; rename the operation")
     }
     let first_ok: bool = op.sig.params.len() > 0 && named_path(s, op.sig.params[0].ty) == "artery.Durable"
@@ -500,6 +535,7 @@ priv fn check_op(s: std.meta.Schema, target: str, op: std.meta.OpSig) fails { st
     }
     let socket_shape: Vec<str> = if name == "on_connect" { ["artery.Socket"] }
         else if name == "on_message" { ["artery.Socket", "str"] }
+        else if name == "on_bytes" { ["artery.Socket", "[u8]"] }
         else if name == "on_close" { ["artery.Socket", "u64", "str"] }
         else { [] }
     if socket_shape.len() > 0 {
@@ -512,6 +548,7 @@ priv fn check_op(s: std.meta.Schema, target: str, op: std.meta.OpSig) fails { st
         if !ok {
             let want: str = if name == "on_connect" { "fn on_connect(obj: artery.Durable, socket: artery.Socket)" }
                 else if name == "on_message" { "fn on_message(obj: artery.Durable, socket: artery.Socket, text: str)" }
+                else if name == "on_bytes" { "fn on_bytes(obj: artery.Durable, socket: artery.Socket, data: [u8])" }
                 else { "fn on_close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str)" }
             fail orefuse("`$target.$name` runs for the object's WebSockets: declare it `$want fails { artery.BindingError };`")
         }
@@ -525,9 +562,14 @@ priv fn durable_of(mut b: std.meta.Builder, u: OUses, binding: str, by_name: boo
     call(mut b, if by_name { u.named } else { u.by_id }, [], [std.meta.read_arg(bl), std.meta.read_arg(p)])
 }
 
+/// Operations only the runtime calls: they have no stub.
+priv fn runtime_only(name: str) -> bool {
+    name == "alarm" || name == "on_connect" || name == "on_message" || name == "on_bytes" || name == "on_close"
+}
+
 /// The stub's body for `op`: the arguments as JSON lines, `ObjectHost.call`, the result decoded.
 priv fn stub_body(mut b: std.meta.Builder, s: std.meta.Schema, u: OUses, binding: str, op: std.meta.OpSig) -> std.meta.Expr {
-    if op.sig.name == "alarm" || op.sig.name == "on_connect" || op.sig.name == "on_message" || op.sig.name == "on_close" {
+    if runtime_only(op.sig.name) {
         let bl: std.meta.Expr = lit(mut b, binding)
         let on: std.meta.Expr = lit(mut b, op.sig.name)
         let c: std.meta.Expr = call(mut b, u.runtime_only, [], [std.meta.read_arg(bl), std.meta.read_arg(on)])
@@ -592,6 +634,26 @@ priv fn dispatch_arm(mut b: std.meta.Builder, s: std.meta.Schema, u: OUses, targ
     std.meta.if_expr(mut b, cond, answer, unit)
 }
 
+/// `dispatch_bytes`'s body: `T.on_bytes(obj, socket, data)?`, or, without that
+/// operation, the failure `dispatch` answers for one the class doesn't have.
+priv fn bytes_body(mut b: std.meta.Builder, u: OUses, target: std.meta.Def, binding: str, ops: Vec<std.meta.OpSig>) -> std.meta.Expr {
+    for op in ops {
+        if op.sig.name != "on_bytes" { continue }
+        let args: Vec<std.meta.CallArg> = []
+        for i in 0..3 { args.push(arg_of(op.sig.params[i].convention, std.meta.param(mut b, i.to_u32()))) }
+        let c: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: target, type_args: [], has_member: true, member: "on_bytes", args,
+        })
+        let ran: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: c })
+        let empty: std.meta.Expr = lit(mut b, "")
+        return std.meta.block_tail(mut b, [ran], empty)
+    }
+    let bl: std.meta.Expr = lit(mut b, binding)
+    let on: std.meta.Expr = lit(mut b, "on_bytes")
+    let none: std.meta.Expr = call(mut b, u.no_op, [], [std.meta.read_arg(bl), std.meta.read_arg(on)])
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: none })
+}
+
 priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let target: str = info.name.clone()
@@ -600,6 +662,7 @@ priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     }
     let u: OUses = OUses {
         durable: std.meta.declared_use(s, "artery.Durable")?,
+        socket: std.meta.declared_use(s, "artery.Socket")?,
         host: std.meta.declared_use(s, "artery.ObjectHost")?,
         check: std.meta.declared_use(s, "artery.object_check")?,
         result: std.meta.declared_use(s, "artery.object_result")?,
@@ -642,7 +705,7 @@ priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     items.push(std.meta.Item.Layer { name: "$target.Stub", params: [], needs: [host_ty], ops: stub_ops })
 
     let arms: Vec<std.meta.Expr> = []
-    for op in ops { arms.push(dispatch_arm(mut b, s, u, s.target, binding, op)) }
+    for op in ops { if op.sig.name != "on_bytes" { arms.push(dispatch_arm(mut b, s, u, s.target, binding, op)) } }
     let bl: std.meta.Expr = lit(mut b, binding)
     let opv: std.meta.Expr = std.meta.param(mut b, 1u32)
     let none: std.meta.Expr = call(mut b, u.no_op, [], [std.meta.read_arg(bl), std.meta.read_arg(opv)])
@@ -663,6 +726,26 @@ priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         needs: [target_ty],
         overflow: std.meta.OverflowMode.Default,
         body: dbody,
+    })
+
+    let bbody: std.meta.Expr = bytes_body(mut b, u, s.target, binding, ops)
+    let obj_ty: std.meta.Ty = std.meta.named_ty(mut b, u.durable)
+    let socket_ty: std.meta.Ty = std.meta.named_ty(mut b, u.socket)
+    let u8_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 })
+    let data_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: u8_ty })
+    let out_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let runs_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
+    items.push(std.meta.Item.Fn {
+        name: "$target.dispatch_bytes",
+        params: [
+            std.meta.ParamSig { name: "obj", ty: obj_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "socket", ty: socket_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "data", ty: data_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+        ],
+        return_type: out_ty,
+        needs: [runs_ty],
+        overflow: std.meta.OverflowMode.Default,
+        body: bbody,
     })
     std.meta.items(b, items)
 }

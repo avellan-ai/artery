@@ -58,8 +58,8 @@ function writeRequest(exports, method, url, headers, body, handle) {
 
 // Strings, each u32 length + UTF-8, written into the instance's memory (a Durable Object call:
 // binding, name, id, op, args). Answers [pointer, allocated size, used size].
-function writeStrings(exports, parts) {
-  let size = 0;
+function writeStrings(exports, parts, data = EMPTY) {
+  let size = data.length;
   for (const s of parts) size += 4 + 3 * s.length;
   const p = exports.blood_alloc(size || 4, 16) >>> 0;
   if (!p) throw new Error("blood_alloc failed");
@@ -71,7 +71,8 @@ function writeStrings(exports, parts) {
     view.setUint32(at, n, true);
     at += 4 + n;
   }
-  return [p, size || 4, at];
+  bytes.set(data, at);
+  return [p, size || 4, at + data.length];
 }
 
 // A growing little-endian byte writer for what imports hand back to the module: one buffer
@@ -622,6 +623,13 @@ export function blood(module, options = {}) {
         if (!ws) { hold(`socket ${text(sp, sn)} isn't open on this object`); return -2; }
         try { ws.send(text(tp, tn)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
       },
+      artery_ws_send_bytes: (wp, wn, sp, sn, p, n) => {
+        const st = self(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        const ws = st.getWebSockets(text(sp, sn))[0];
+        if (!ws) { hold(`socket ${text(sp, sn)} isn't open on this object`); return -2; }
+        try { ws.send(read(p, n)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
       artery_ws_list: (wp, wn) => {
         const st = self(ctx, text(wp, wn));
         if (typeof st === "string") { hold(st); return -2; }
@@ -874,7 +882,7 @@ export function blood(module, options = {}) {
   // A call to a Durable Object, inside it: runs the module's artery_object on a pooled
   // instance, always under JSPI (its storage is synchronous, but alarms and calls out wait).
   // Answers [ok, JSON text or reason].
-  async function object(state, env, binding, name, op, args) {
+  async function object(state, env, binding, name, op, args, data) {
     const it = pool.pop() ?? instantiate();
     const ex = it.inst.exports;
     const ctx = it.ctx;
@@ -888,7 +896,7 @@ export function blood(module, options = {}) {
     let ok = false, p = 0, size = 0;
     try {
       let used;
-      [p, size, used] = writeStrings(ex, [binding, name, id, op, args]);
+      [p, size, used] = writeStrings(ex, [binding, name, id, op, args], data);
       await it.object(p, used);
       ex.blood_free(p, size);
       ok = ctx.reply !== null;
@@ -915,6 +923,7 @@ export function blood(module, options = {}) {
     try { return st.sql.exec("SELECT v FROM artery_meta WHERE k = 'name'").raw().next().value?.[0]; } catch { return undefined; }
   }
   function objectClass(Base, binding) {
+    let takesBytes = true;
     return class extends Base {
       async artery(op, args, name) {
         let known = this.ctx.id.name ?? this.arteryName;
@@ -935,8 +944,9 @@ export function blood(module, options = {}) {
       }
       // WebSockets, with Cloudflare's hibernation API: the runtime holds the sockets, so the
       // object can be evicted between messages. Each is tagged with an id (its artery.Socket)
-      // and carries the object's name in its attachment. The on_connect/on_message/on_close
-      // operations run when the class declares them.
+      // and carries the object's name in its attachment. The on_connect/on_message/on_bytes/
+      // on_close operations run when the class declares them; without on_bytes, on_message gets
+      // a binary message read as UTF-8.
       async fetch(request) {
         if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
           return new Response("Upgrade Required\n", { status: 426 });
@@ -951,6 +961,12 @@ export function blood(module, options = {}) {
       }
       async webSocketMessage(ws, message) {
         const a = ws.deserializeAttachment() ?? {};
+        if (takesBytes && typeof message !== "string") {
+          const [ok, out] = await object(this.ctx, this.env, binding, a.name ?? "", "on_bytes", a.sid, new Uint8Array(message));
+          if (ok) return;
+          takesBytes = out !== "no operation `on_bytes`";
+          if (takesBytes) return console.error(`artery: ${binding} on_bytes: ${out}`);
+        }
         const text = typeof message === "string" ? message : dec.decode(message);
         await this.socketEvent(a.name ?? "", "on_message", [{ id: a.sid }, text]);
       }

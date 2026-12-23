@@ -1,7 +1,7 @@
 // Streaming, checked from the outside: runs `artery dev` on this app and reads its answers as a
 // visitor does, with the time each piece arrived. A stand-in for a model runs beside it, which
 // notes what it sent and when its connections closed.
-//   node check.mjs [pieces|model|slow ..] (default: all, one after the other; PORT, default 8791)
+//   node check.mjs [pieces|model|sockets|slow ..] (default: all, one after the other; PORT, default 8791)
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -17,13 +17,13 @@ function check(ok, what) {
 	if (!ok) failed++;
 }
 
-// One request on a connection of its own: { status, headers, pieces: [[ms, text]], end, ms }.
+// One request on a connection of its own: { status, headers, pieces: [[ms, text]], end, ms, t0 }.
 // `leave` hangs up that many ms after the first piece.
 function get(path, { headers = {}, method = "GET", leave = null } = {}) {
 	return new Promise((resolve) => {
 		const t0 = performance.now(), pieces = [];
 		const now = () => Math.round(performance.now() - t0);
-		const done = (res, end) => resolve({ status: res?.statusCode, headers: res?.headers ?? {}, pieces, text: pieces.map((p) => p[1]).join(""), end, ms: now() });
+		const done = (res, end) => resolve({ status: res?.statusCode, headers: res?.headers ?? {}, pieces, text: pieces.map((p) => p[1]).join(""), end, ms: now(), t0 });
 		const req = http.request(base + path, { headers, method, agent: false }, (res) => {
 			res.on("data", (d) => {
 				if (!pieces.length && leave !== null) setTimeout(() => req.destroy(), leave);
@@ -137,9 +137,9 @@ checks.model = async () => {
 	for (const how of ["relay", "tokens", "pass"]) {
 		const r = await get(`/${how}/say/10/200`);
 		const words = how === "tokens" ? r.pieces.filter((p) => p[1].includes("word")) : r.pieces;
-		const late = words.map((p, i) => p[0] - last().sent[i]);
+		const late = words.map((p, i) => Math.round(r.t0 + p[0] - last().t0 - last().sent[i]));
 		check(words.length === 10 && r.end === "whole" && r.text.includes("word9"), `${how}: ten pieces, as the model sends them`);
-		console.log(`     each reached the visitor ${late.join(", ")} ms after the visitor asked, less when the model sent it`);
+		console.log(`     each reached the visitor ${late.join(", ")} ms after the model sent it`);
 		if (how === "pass") check(r.headers["x-model"] === "stand-in", "pass: with the model's headers");
 	}
 	for (const how of ["relay", "pass"]) {
@@ -159,6 +159,39 @@ checks.model = async () => {
 	const call = last(), left = Math.round(performance.now() - call.t0);
 	check(await until(() => call.closed !== null, 3000), `tokens: the visitor left a silent model at ${left} ms and its connection closed at ${call.closed} ms (a comment every 1000 ms)`);
 	check((await get("/ticks/2/10")).text === "0 -\n1 -\n", "and the Worker still answers");
+};
+
+// Bytes over WebSockets, both ways.
+checks.sockets = async () => {
+	const open = (path) => new Promise((resolve, reject) => {
+		const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`), got = [];
+		ws.binaryType = "arraybuffer";
+		ws.onmessage = (e) => got.push(typeof e.data === "string" ? e.data : Buffer.from(e.data));
+		ws.onopen = () => resolve({ ws, got });
+		ws.onerror = () => reject(new Error(`no socket at ${path}`));
+	});
+	const all = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+	const a = await open("/wires/w"), b = await open("/wires/w"), other = await open("/wires/x");
+	a.ws.send(all);
+	await until(() => a.got.length && b.got.length, 2000);
+	check(a.got.length === 1 && Buffer.isBuffer(a.got[0]) && a.got[0].equals(all), `bytes 0 to 255 come back the same, as a binary message (${a.got[0]?.length} bytes)`);
+	check(b.got.length === 1 && all.equals(b.got[0]) && other.got.length === 0, "and reach the wire's other socket, and no other wire's");
+	const large = Buffer.alloc(1024 * 1024, all);
+	a.got.length = 0;
+	const t0 = performance.now();
+	a.ws.send(large);
+	a.ws.send(new Uint8Array(0));
+	a.ws.send("plain text");
+	for (let i = 0; i < 200; i++) a.ws.send(new Uint8Array(960).fill(i));
+	await until(() => a.got.length === 203, 5000);
+	check(large.equals(a.got[0]) && a.got[1]?.length === 0 && a.got[2] === "plain text", "1 MiB, an empty message and a text one, each as it was sent");
+	check(a.got.slice(3).length === 200 && a.got.slice(3).every((m, i) => m.length === 960 && m.every((x) => x === i)), `then 200 messages of 960 bytes in order (all in ${Math.round(performance.now() - t0)} ms)`);
+	const e = await open("/echoes/e");
+	e.ws.send(Buffer.from("héllo"));
+	e.ws.send("again");
+	await until(() => e.got.length === 2, 2000);
+	check(e.got[0] === "héllo" && e.got[1] === "again", "a class without on_bytes gets a binary message as text, as before");
+	for (const s of [a, b, other, e]) s.ws.close();
 };
 
 // Memory stays flat when the reader is slower than the route, or than the model.

@@ -1,7 +1,7 @@
 // Streaming, checked from the outside: runs `artery dev` on this app and reads its answers as a
 // visitor does, with the time each piece arrived. A stand-in for a model runs beside it, which
 // notes what it sent and when its connections closed.
-//   node check.mjs [pieces|model|sockets|slow ..] (default: all, one after the other; PORT, default 8791)
+//   node check.mjs [pieces|model|edges|sockets|slow ..] (default: all, one after the other; PORT, default 8791)
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -52,7 +52,8 @@ function memory() {
 }
 
 // The model. /say/N/MS sends N words MS apart; /quiet one word and then nothing for a minute;
-// /flood/MB as much as is taken; /gzip a compressed answer; /cut half of one.
+// /flood/MB as much as is taken; /gzip a compressed answer; /cut half of one; /parts two pieces of
+// a known length, with headers meant for this connection only; /none/STATUS no body.
 const calls = [];
 const model = http.createServer(async (req, res) => {
 	const [, what, a, b] = req.url.split("/");
@@ -76,6 +77,13 @@ const model = http.createServer(async (req, res) => {
 			if (!res.write(piece)) await new Promise((r) => { go = r; });
 		}
 		res.end();
+	} else if (what === "parts") {
+		res.writeHead(200, { "content-length": "10", connection: "x-hop", "x-hop": "secret", "proxy-authorization": "secret" });
+		say("first");
+		await sleep(100);
+		res.end("rest.");
+	} else if (what === "none") {
+		res.writeHead(Number(a)).end();
 	} else if (what === "gzip") {
 		res.setHeader("content-encoding", "gzip");
 		res.end(zlib.gzipSync("squeezed ".repeat(1000)));
@@ -161,6 +169,25 @@ checks.model = async () => {
 	check((await get("/ticks/2/10")).text === "0 -\n1 -\n", "and the Worker still answers");
 };
 
+// Answers without a body, half-read ones, ones that can't be made, and waits longer than a timer.
+checks.edges = async () => {
+	for (const path of ["/relay/none/204", "/relay/none/205", "/relay/none/304", "/pass/none/204", "/as/205/parts"]) {
+		const r = await get(path);
+		check(String(r.status) === /\d+/.exec(path)[0] && r.end === "whole" && r.text === "", `${path} has no body (${r.status}, ${r.end})`);
+	}
+	const whole = await get("/pass/parts");
+	check(whole.text === "firstrest." && !whole.headers["x-hop"] && !whole.headers["proxy-authorization"] && whole.headers["x-model"], "pass: without the headers meant for the model's own connection");
+	const rest = await get("/rest/parts");
+	check(rest.status === 200 && rest.end === "whole" && rest.text === "rest." && !rest.headers["content-length"], `rest: what is left after the first piece ("${rest.text}", ${rest.end})`);
+	await get("/rest/say/50/200", { leave: 500 });
+	check(await until(() => last().closed !== null, 3000) && !last().whole && last().sent.length > 1, `rest: the model's connection closed when the visitor left, ${last().sent.length} of 50 words sent`);
+	const odd = await get("/as/600/say/50/200");
+	check(odd.status === 500 && !odd.text.includes("hung"), `an answer that can't be made fails, and says why (${odd.status}, ${odd.text.split("\n")[0].slice(0, 90)})`);
+	check(await until(() => last().closed !== null, 1000) && !last().whole, "and its fetch is stopped");
+	const long = await get("/ticks/2/4294967295", { leave: 500 }), quiet = await get("/events/2/500?beat=4294967295");
+	check(long.pieces.length === 1 && !quiet.text.includes(":\n\n"), `the longest pause and beat don't come round at once (${long.pieces.length} piece, ${quiet.pieces.length} events)`);
+};
+
 // Bytes over WebSockets, both ways.
 checks.sockets = async () => {
 	const open = (path) => new Promise((resolve, reject) => {
@@ -176,6 +203,10 @@ checks.sockets = async () => {
 	await until(() => a.got.length && b.got.length, 2000);
 	check(a.got.length === 1 && Buffer.isBuffer(a.got[0]) && a.got[0].equals(all), `bytes 0 to 255 come back the same, as a binary message (${a.got[0]?.length} bytes)`);
 	check(b.got.length === 1 && all.equals(b.got[0]) && other.got.length === 0, "and reach the wire's other socket, and no other wire's");
+	a.ws.send(new Uint8Array(1));
+	a.ws.send(all);
+	await until(() => a.got.length === 2, 2000);
+	check(a.got.length === 2 && all.equals(Buffer.from(a.got[1])), "a message the class fails on, whatever its reason says, doesn't change how the next is read");
 	const large = Buffer.alloc(1024 * 1024, all);
 	a.got.length = 0;
 	const t0 = performance.now();

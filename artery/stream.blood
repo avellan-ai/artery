@@ -116,11 +116,13 @@ priv fn breaks(s: str) -> bool {
     s.contains("\n") || s.contains("\r")
 }
 
-/// Answers piece by piece: `body` runs with the answer already under way.
+/// Answers piece by piece: `body` runs with the answer already under way. It doesn't run when
+/// nobody would read it: for HEAD, and for a status that has no body (204, 205, 304).
 pub fn artery.stream(head: artery.StreamHead, body: artery.Outgoing -> () fails E) -> artery.Response needs { artery.Streams } fails { artery.BindingError, E } {
     let headers: artery.Headers = head.headers.clone()
     if headers.get("content-type") is .None { headers.set("content-type", head.content_type) }
-    let id: u64 = artery.Streams.open(head.status, headers, 0)?
+    let empty: bool = head.status == 204 || head.status == 205 || head.status == 304
+    let id: u64 = if empty { 0 } else { artery.Streams.open(head.status, headers, 0)? }
     let out: artery.Outgoing = artery.Outgoing { id }
     defer let_go(move out)
     if id != 0 { body(out)? }

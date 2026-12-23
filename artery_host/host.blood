@@ -91,6 +91,11 @@ priv fn small(n: u64) -> u32 {
     if n > 4294967295 { 4294967295u32 } else { n.to_u32() }
 }
 
+/// A wait as the u32 the import takes: a JavaScript timer's longest, some 24 days, at most.
+priv fn wait(ms: u64) -> u32 {
+    if ms > 2147483647 { 2147483647u32 } else { ms.to_u32() }
+}
+
 pub layer artery.KvHost.Live: artery.KvHost needs { artery.host.Sys } {
     fn get(binding: str, key: str) -> Option<str> fails { artery.BindingError } {
         let n: i32 = artery.host.Sys.kv_get(binding, key)
@@ -164,7 +169,7 @@ pub layer artery.RequestData.Live: artery.RequestData needs { artery.host.Sys } 
 /// The answer goes straight from the shim to the visitor, so `end` has no pieces to give back.
 pub layer artery.Streams.Live: artery.Streams needs { artery.host.Sys } {
     fn open(status: u16, headers: artery.Headers, beat_ms: u64) -> u64 fails { artery.BindingError } {
-        let n: i32 = artery.host.Sys.stream_open(status.to_u32(), artery.encode_headers(headers), small(beat_ms))
+        let n: i32 = artery.host.Sys.stream_open(status.to_u32(), artery.encode_headers(headers), wait(beat_ms))
         if n < 0 { fail failed("stream", n) }
         n.to_u64()
     }
@@ -173,7 +178,7 @@ pub layer artery.Streams.Live: artery.Streams needs { artery.host.Sys } {
         if n < 0 { fail failed("stream", n) }
     }
     fn pause(stream: u64, ms: u64) fails { artery.BindingError } {
-        let n: i32 = artery.host.Sys.stream_pause(small(stream), small(ms))
+        let n: i32 = artery.host.Sys.stream_pause(small(stream), wait(ms))
         if n < 0 { fail failed("stream", n) }
     }
     fn end(stream: u64) -> Vec<u8> fails { artery.BindingError } {
@@ -203,10 +208,10 @@ pub layer artery.Fetch.Live: artery.Fetch needs { artery.host.Sys, artery.Reques
         .Some(taken_bytes(n))
     }
     fn stop(id: u64) { artery.host.Sys.fetch_stop(small(id)) }
-    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError } {
+    fn rest(id: u64) -> artery.Rest fails { artery.BindingError } {
         let n: i32 = artery.host.Sys.fetch_pass(small(id))
         if n < 0 { fail failed("fetch", n) }
-        []
+        artery.Rest { begun: n == 1 }
     }
 }
 

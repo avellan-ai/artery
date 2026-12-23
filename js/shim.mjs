@@ -315,6 +315,8 @@ export function blood(module, options = {}) {
       return globalThis.fetch(r.url, { method: r.method, headers: r.headers, body: r.body.length ? r.body : undefined, signal });
     };
     const responseHead = (res) => new Out().u32(res.status).str([...res.headers].map(([k, v]) => `${k}: ${v}\n`).join(""));
+    // An opened body the run may still read: once passed on, it is the visitor's.
+    const reading = (id) => { const b = ctx.bodies?.get(id >>> 0); return b?.passed ? null : b; };
     const failFetch = (e) => { hold(ctx.answer?.gone ? GONE : String(e?.message ?? e)); return -2; };
     const failR2 = (name, err) => { hold(err ? String(err) : `no R2 bucket bound as ${name}`); return -2; };
     const imports = { env: {
@@ -388,7 +390,7 @@ export function blood(module, options = {}) {
         } catch (e) { ctx.bodies.delete(id); return failFetch(e); }
       }),
       artery_fetch_next: io(async (id) => {
-        const body = ctx.bodies?.get(id >>> 0);
+        const body = reading(id);
         if (!body) return failFetch(NO_BODY);
         if (!body.res.body) return -1;
         try {
@@ -401,10 +403,18 @@ export function blood(module, options = {}) {
         } catch (e) { return failFetch(e); }
       }),
       artery_fetch_stop: (id) => {
-        ctx.bodies?.get(id >>> 0)?.stop.abort();
-        ctx.bodies?.delete(id >>> 0);
+        const body = reading(id);
+        if (!body) return;
+        body.stop.abort();
+        ctx.bodies.delete(id >>> 0);
       },
-      artery_fetch_pass: (id) => (ctx.bodies?.has(id >>> 0) ? 0 : failFetch(NO_BODY)),
+      // 1 when part of it has been read.
+      artery_fetch_pass: (id) => {
+        const body = reading(id);
+        if (!body) return failFetch(NO_BODY);
+        body.passed = true;
+        return body.reader ? 1 : 0;
+      },
       artery_r2_get: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
@@ -783,25 +793,24 @@ export function blood(module, options = {}) {
       if (!ok) return new Response("Internal Server Error\n", { status: 500 });
       if (out.r2) return serveR2(request, out, env);
       if (out.ws) return connect(request, out, env, state.exec);
-      const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
+      const noBody = method === "HEAD" || out.status === 204 || out.status === 205 || out.status === 304;
       if (out.open) return passOn(passed, out, noBody);
       return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
     };
-    const ran = () => { ex.blood_free(p, size); return finish(null); };
     const stopped = (e) => finish(e ?? new Error("unknown"));
     if (sync) {
-      try { it.sync(p, used); } catch (e) { return stopped(e); }
-      return ran();
+      try { it.sync(p, used); ex.blood_free(p, size); } catch (e) { return stopped(e); }
+      return finish(null);
     }
     // artery.stream answers while the route is still running: its Response settles this promise,
     // and the run goes on behind it, kept alive past a visitor who leaves so that it can end.
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       let over = null;
       ctx.begin = (res) => {
         state.exec?.waitUntil?.(new Promise((r) => { over = r; }));
         resolve(res);
       };
-      it.handle(p, used).then(ran, stopped).then((res) => { over?.(); resolve(res); });
+      it.handle(p, used).then(() => ex.blood_free(p, size)).then(() => finish(null), stopped).then(resolve, reject).finally(() => over?.());
     });
   }
 
@@ -813,8 +822,12 @@ export function blood(module, options = {}) {
       return new Response("Internal Server Error\n", { status: 500 });
     }
     if (noBody) body.stop.abort();
+    // The runtime won't take a body that has been read from, but it pipes what is left of one.
     body.reader?.releaseLock();
-    return new Response(noBody ? null : body.res.body, { status: out.status, headers: out.headers });
+    try {
+      const rest = noBody ? null : body.reader ? body.res.body.pipeThrough(new TransformStream()) : body.res.body;
+      return new Response(rest, { status: out.status, headers: out.headers });
+    } catch (e) { body.stop.abort(); throw e; }
   }
 
   // A route answered artery.websocket(room): hand the upgrade request to that object, whose
@@ -963,9 +976,9 @@ export function blood(module, options = {}) {
         const a = ws.deserializeAttachment() ?? {};
         if (takesBytes && typeof message !== "string") {
           const [ok, out] = await object(this.ctx, this.env, binding, a.name ?? "", "on_bytes", a.sid, new Uint8Array(message));
-          if (ok) return;
-          takesBytes = out !== "no operation `on_bytes`";
-          if (takesBytes) return console.error(`artery: ${binding} on_bytes: ${out}`);
+          if (!ok) return console.error(`artery: ${binding} on_bytes: ${out}`);
+          takesBytes = out === "true";
+          if (takesBytes) return;
         }
         const text = typeof message === "string" ? message : dec.decode(message);
         await this.socketEvent(a.name ?? "", "on_message", [{ id: a.sid }, text]);

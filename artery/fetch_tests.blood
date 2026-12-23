@@ -20,12 +20,29 @@ test "an opened answer is read as it arrives, to its end" {
 test "a passed-on answer keeps its status and headers, and what is left of the body" {
     provide { artery.Testing } {
         let res = artery.Response.json(203, "")
+        res.headers.set("content-length", "3")
         artery.FetchControl.reply_in_pieces("https://model.example/chat", res, ["a", "b", "c"])
         let r = artery.Fetch.open(from_model())?
         let _ = r.next()?
         let out = r.pass_on()?
         assert out.status == 203 && out.text_body() == "bc"
         assert out.headers.get("content-type") == .Some("application/json")
+        assert out.headers.get("content-length") is .None
+        let all = artery.Fetch.open(from_model())?.pass_on()?
+        assert all.text_body() == "abc" && all.headers.get("content-length") == .Some("3")
+    }
+}
+
+test "headers for the other server's own connection aren't passed on" {
+    provide { artery.Testing } {
+        let res = artery.Response { status: 200 }
+        res.headers.set("Connection", "keep-alive, X-Hop")
+        res.headers.set("x-hop", "secret")
+        res.headers.set("Proxy-Authorization", "secret")
+        res.headers.set("x-kept", "yes")
+        artery.FetchControl.reply("https://model.example/chat", res)
+        let out = artery.Fetch.open(from_model())?.pass_on()?
+        assert out.headers.len() == 1 && out.headers.get("x-kept") == .Some("yes")
     }
 }
 

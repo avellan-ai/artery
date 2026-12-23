@@ -11,9 +11,9 @@ pub service flow.App {
     @artery.get("/ticks/{n}/{ms}")
     fn ticks(n: u64, ms: u64, req: artery.Request) -> artery.Response fails { artery.BindingError }
 
-    /// The same as server-sent events.
+    /// The same as server-sent events, with a comment every `beat` ms (1000).
     @artery.get("/events/{n}/{ms}")
-    fn events(n: u64, ms: u64) -> artery.Response fails { artery.BindingError }
+    fn events(n: u64, ms: u64, @artery.from(query) beat: Option<u64>) -> artery.Response fails { artery.BindingError }
 
     /// `mb` megabytes in pieces of 64 KiB, as fast as the visitor takes them.
     @artery.get("/big/{mb}")
@@ -35,6 +35,14 @@ pub service flow.App {
     @artery.get("/pass/{*path}")
     fn pass(path: str) -> artery.Response fails { artery.BindingError }
 
+    /// The same under another status.
+    @artery.get("/as/{status}/{*path}")
+    fn pass_as(status: u64, path: str) -> artery.Response fails { artery.BindingError }
+
+    /// What is left of the model's answer once its first piece is read.
+    @artery.get("/rest/{*path}")
+    fn rest(path: str) -> artery.Response fails { artery.BindingError }
+
     /// WebSockets to the wire or the echo of that name.
     @artery.get("/wires/{name}")
     fn wire(name: str) -> artery.Response
@@ -55,8 +63,8 @@ pub layer flow.App.Live: flow.App needs { artery.Streams, artery.Fetch, artery.V
         }?
     }
 
-    fn events(n: u64, ms: u64) -> artery.Response fails { artery.BindingError } {
-        artery.events(beat_ms: 1000) { out =>
+    fn events(n: u64, ms: u64, beat: Option<u64>) -> artery.Response fails { artery.BindingError } {
+        artery.events(beat_ms: beat ?? 1000) { out =>
             for i in 0..n {
                 if i > 0 { out.pause(ms)? }
                 out.send(name: "tick", id: "$i", data: "$i")?
@@ -96,6 +104,18 @@ pub layer flow.App.Live: flow.App needs { artery.Streams, artery.Fetch, artery.V
 
     fn pass(path: str) -> artery.Response fails { artery.BindingError } {
         ask(path)?.pass_on()?
+    }
+
+    fn pass_as(status: u64, path: str) -> artery.Response fails { artery.BindingError } {
+        let res: artery.Response = ask(path)?.pass_on()?
+        res.status = status.to_u16()
+        res
+    }
+
+    fn rest(path: str) -> artery.Response fails { artery.BindingError } {
+        let answer: artery.Incoming = ask(path)?
+        let _ = answer.next()?
+        answer.pass_on()?
     }
 
     fn wire(name: str) -> artery.Response { artery.websocket(flow.Wire.named(name)) }

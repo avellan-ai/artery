@@ -317,7 +317,7 @@ ${c.objectClasses.map((o) => `    if call.object.binding == "${o.binding}" {
         provide { artery.host.Worker, ${live}${c.objectClasses.filter((x) => x !== o).map((x) => `${x.service}.Stub, `).join("")}${o.layer} } {
             try {
                 artery.host.object_reply(if call.op == "on_bytes" {
-                    ${o.service}.dispatch_bytes(call.object, artery.Socket { id: call.args.clone() }, call.data)?
+                    "\${${o.service}.dispatch_bytes(call.object, artery.Socket { id: call.args.clone() }, call.data)?}"
                 } else { ${o.service}.dispatch(call.object, call.op, call.args)? })
             } catch { e => artery.host.object_fail(e) }
         }

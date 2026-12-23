@@ -26,7 +26,7 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
-| 64 native tests, 48 compile-fail fixtures (run in parallel) | ✅ | `blood test`, `sh tests/refusals/check.sh` |
+| 66 native tests, 48 compile-fail fixtures (run in parallel) | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
 ## An app
 
@@ -405,7 +405,8 @@ no `named`/`id`/`dispatch`/`dispatch_bytes`):
   derive `std.Json` (unit results are none).
 - `chat.Room.dispatch(obj, op, args)`, which the object's entry calls: decodes, calls the
   service (the app's own layer, provided there), encodes. `chat.Room.dispatch_bytes(obj, socket,
-  data)` does the same for a binary WebSocket message, whose bytes cross as they are.
+  data)` does the same for a binary WebSocket message, whose bytes cross as they are; it answers
+  `false` for a class without `on_bytes`.
 
 The CLI does the rest. For each class it finds (`@derive(artery.DurableObject)` in `app/`) the
 generated entry provides `chat.Room.Stub` to the routes, and the `artery_object` export provides
@@ -548,6 +549,12 @@ What to know:
   connects again by itself after a stream ends, unless the page closes it.
 - **A slow reader.** `write` returns when the visitor's side has asked for the piece, so one piece
   waits at a time, and `next` isn't called meanwhile, so the fetched body waits in its socket.
+- **Statuses without a body** (204, 205, 304), like HEAD, don't run the block: the visitor gets the
+  status and headers. Relaying such an answer needs no special case.
+- **What `pass_on` leaves out:** the headers for the other server's own connection (`Connection`,
+  those it names, `Proxy-Authorization` and the like), and `Content-Length` once `next` has read a
+  part. The body then is what was left.
+- **The longest `pause` and `beat_ms`** is a JavaScript timer's, some 24 days; more is cut to that.
 - **A failure after the first piece.** The status has gone. The visitor gets the pieces so far and
   then a broken connection, never a clean end; the reason goes to the Worker's log. An event
   stream that wants to say more catches the failure and sends an event.
@@ -574,10 +581,10 @@ the other server that notes what it sent and when its connections closed:
 
 In local workerd without the dev server, 400 open streams added about 50 MB, `/hello` stayed at
 0.1 to 0.2 ms, and a 960-byte binary message went there and back in 0.08 ms. Ordinary routes, the
-bench app before and after in alternating rounds: `/hello` 6.5 and 6.7 µs of CPU in Node (6.3 when
-the old one was measured twice), `/page` 10.0 and 10.1, `/kv` 7.8 and 8.3 (8.0). Its wasm grew
-from 157,579 to 158,354 bytes, and the shim, which every app gets, from 38,470
-to 47,775 (10.8 to 13.5 KB gzipped).
+bench app before and after in alternating rounds: `/hello` 6.8 and 6.9 µs of CPU in Node (6.9 when
+the old one was measured twice), `/page` 11.7 and 11.4 (11.4), `/kv` 9.0 and 9.6 (9.0): a route that
+waits costs about half a microsecond more. Its wasm grew from 157,579 to 158,354 bytes, and the
+shim, which every app gets, from 38,470 to 48,394 (10.8 to 13.7 KB gzipped).
 
 **Not measured on Cloudflare:** when it reports that a visitor left, how it counts the memory of
 suspended instances, and `pass_on` through its proxies. Request bodies are still read whole.

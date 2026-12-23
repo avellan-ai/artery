@@ -1,7 +1,8 @@
 /// Rooms whose WebSockets carry bytes.
 namespace flow
 
-/// Text goes back to who sent it, bytes go to everyone.
+/// Text goes back to who sent it, bytes go to everyone. A lone zero byte is refused, in the words
+/// a class without `on_bytes` is answered with: the shim must not take the one for the other.
 @derive(artery.DurableObject) @artery.binding("WIRES")
 pub service flow.Wire {
     fn on_message(wire: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
@@ -14,6 +15,7 @@ pub layer flow.Wire.Live: flow.Wire needs { artery.Sockets } {
     }
     fn on_bytes(wire: artery.Durable, socket: artery.Socket, data: [u8]) fails { artery.BindingError } {
         let _ = socket
+        if data.len() == 1 && data[0] == 0 { fail artery.BindingError { binding: "WIRES", reason: "no operation `on_bytes`" } }
         wire.broadcast_bytes(data)?
     }
 }

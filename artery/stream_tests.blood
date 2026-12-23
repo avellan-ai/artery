@@ -99,3 +99,13 @@ test "a failure after the first piece reaches artery.Fail, with the piece alread
         assert artery.StreamsControl.pieces() == ["half"]
     }
 }
+
+test "a status without a body doesn't run the block" {
+    provide { artery.Testing } {
+        for status in [204u16, 205u16, 304u16] {
+            let r = artery.stream(status: status) { out => out.write("never")? }?
+            assert r.status == status && r.body.len() == 0
+        }
+        assert artery.StreamsControl.pieces().len() == 0
+    }
+}

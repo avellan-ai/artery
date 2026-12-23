@@ -59,7 +59,7 @@ pub fn artery.Durable.key(o: artery.Durable) -> str {
     uses: [
         artery.binding, artery.Durable, artery.Socket, artery.ObjectHost, artery.BindingError,
         artery.object_check, artery.object_result, artery.object_arg, artery.object_join, artery.object_arg_at,
-        artery.object_no_op, artery.object_runtime_only, artery.durable_named, artery.durable_id,
+        artery.object_no_op, artery.object_no_bytes, artery.object_runtime_only, artery.durable_named, artery.durable_id,
     ],
 )
 pub trait DurableObject {}
@@ -121,6 +121,9 @@ pub fn artery.object_result<T: std.Json>(text: str, binding: str) -> T fails { a
 pub fn artery.object_no_op(binding: str, op: str) -> str fails { artery.BindingError } {
     fail artery.BindingError { binding: binding.clone(), reason: "no operation `$op`" }
 }
+
+/// What `dispatch_bytes` answers for a class without `on_bytes`.
+pub fn artery.object_no_bytes() -> bool fails { artery.BindingError } { false }
 
 /// What a stub answers for an operation only the runtime calls (`alarm`).
 pub fn artery.object_runtime_only(binding: str, op: str) fails { artery.BindingError } {
@@ -497,6 +500,7 @@ priv struct OUses {
     join: std.meta.Def
     arg_at: std.meta.Def
     no_op: std.meta.Def
+    no_bytes: std.meta.Def
     runtime_only: std.meta.Def
     named: std.meta.Def
     by_id: std.meta.Def
@@ -634,9 +638,9 @@ priv fn dispatch_arm(mut b: std.meta.Builder, s: std.meta.Schema, u: OUses, targ
     std.meta.if_expr(mut b, cond, answer, unit)
 }
 
-/// `dispatch_bytes`'s body: `T.on_bytes(obj, socket, data)?`, or, without that
-/// operation, the failure `dispatch` answers for one the class doesn't have.
-priv fn bytes_body(mut b: std.meta.Builder, u: OUses, target: std.meta.Def, binding: str, ops: Vec<std.meta.OpSig>) -> std.meta.Expr {
+/// `dispatch_bytes`'s body: `T.on_bytes(obj, socket, data)?` and `true`, or `false` when the class
+/// doesn't have that operation.
+priv fn bytes_body(mut b: std.meta.Builder, u: OUses, target: std.meta.Def, ops: Vec<std.meta.OpSig>) -> std.meta.Expr {
     for op in ops {
         if op.sig.name != "on_bytes" { continue }
         let args: Vec<std.meta.CallArg> = []
@@ -645,12 +649,10 @@ priv fn bytes_body(mut b: std.meta.Builder, u: OUses, target: std.meta.Def, bind
             callee: target, type_args: [], has_member: true, member: "on_bytes", args,
         })
         let ran: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: c })
-        let empty: std.meta.Expr = lit(mut b, "")
-        return std.meta.block_tail(mut b, [ran], empty)
+        let yes: std.meta.Expr = std.meta.bool_lit(mut b, true)
+        return std.meta.block_tail(mut b, [ran], yes)
     }
-    let bl: std.meta.Expr = lit(mut b, binding)
-    let on: std.meta.Expr = lit(mut b, "on_bytes")
-    let none: std.meta.Expr = call(mut b, u.no_op, [], [std.meta.read_arg(bl), std.meta.read_arg(on)])
+    let none: std.meta.Expr = call(mut b, u.no_bytes, [], [])
     std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: none })
 }
 
@@ -670,6 +672,7 @@ priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         join: std.meta.declared_use(s, "artery.object_join")?,
         arg_at: std.meta.declared_use(s, "artery.object_arg_at")?,
         no_op: std.meta.declared_use(s, "artery.object_no_op")?,
+        no_bytes: std.meta.declared_use(s, "artery.object_no_bytes")?,
         runtime_only: std.meta.declared_use(s, "artery.object_runtime_only")?,
         named: std.meta.declared_use(s, "artery.durable_named")?,
         by_id: std.meta.declared_use(s, "artery.durable_id")?,
@@ -728,12 +731,12 @@ priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         body: dbody,
     })
 
-    let bbody: std.meta.Expr = bytes_body(mut b, u, s.target, binding, ops)
+    let bbody: std.meta.Expr = bytes_body(mut b, u, s.target, ops)
     let obj_ty: std.meta.Ty = std.meta.named_ty(mut b, u.durable)
     let socket_ty: std.meta.Ty = std.meta.named_ty(mut b, u.socket)
     let u8_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 })
     let data_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Slice { elem: u8_ty })
-    let out_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let out_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Bool)
     let runs_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
     items.push(std.meta.Item.Fn {
         name: "$target.dispatch_bytes",

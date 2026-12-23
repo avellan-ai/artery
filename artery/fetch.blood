@@ -30,7 +30,14 @@ pub service artery.Fetch {
     fn stop(id: u64);
     /// Marks body `id` as the route's answer (`answer.pass_on()`), and answers what is left of it
     /// where it was kept (the test layer; on the Worker it goes to the visitor unread).
-    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError };
+    fn rest(id: u64) -> artery.Rest fails { artery.BindingError };
+}
+
+/// What `pass_on` hands to the visitor.
+pub struct artery.Rest {
+    /// Some of the body has been read.
+    pub begun: bool
+    pub left: Vec<u8> = []
 }
 
 /// An answer whose body is still arriving.
@@ -53,11 +60,30 @@ pub fn artery.Incoming.stop(move r: artery.Incoming) needs { artery.Fetch } {
 
 /// The route's answer: this status, these headers and what is left of the body, straight from
 /// there to the visitor. The route is done meanwhile, so no instance is held for it. Headers may
-/// still be changed on the Response. A visitor who leaves is noticed at the next piece, so a server
+/// still be changed on the Response; those for the other server's own connection stay behind, and
+/// so does the body's length when part of it has been read. A visitor who leaves is noticed at the next piece, so a server
 /// that goes silent keeps its connection until it speaks or closes.
 pub fn artery.Incoming.pass_on(move r: artery.Incoming) -> artery.Response needs { artery.Fetch } fails { artery.BindingError } {
-    let left: Vec<u8> = artery.Fetch.rest(r.id)?
-    artery.Response { status: r.status, headers: r.headers.clone(), body: std.bytes.Bytes.from_vec(left), source: artery.BodySource { id: r.id } }
+    let rest: artery.Rest = artery.Fetch.rest(r.id)?
+    let headers: artery.Headers = onward(r.headers, rest.begun)
+    artery.Response { status: r.status, headers, body: std.bytes.Bytes.from_vec(rest.left), source: artery.BodySource { id: r.id } }
+}
+
+/// `h` without the headers that are about one connection (RFC 9110, 7.6.1), those its `Connection`
+/// names among them, and without the length of a body that has been `begun`.
+priv fn onward(h: artery.Headers, begun: bool) -> artery.Headers {
+    let drop: Vec<str> = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"]
+    if begun { drop.push("content-length") }
+    for i in 0..h.len() {
+        let (name, value) = h.at(i)
+        if std.text.ascii_lower_str(name) == "connection" { for n in value.split(",") { drop.push(std.text.ascii_lower_str(n.trim())) } }
+    }
+    let out: artery.Headers = artery.Headers.new()
+    for i in 0..h.len() {
+        let (name, value) = h.at(i)
+        if !drop.contains(std.text.ascii_lower_str(name)) { out.add(name, value) }
+    }
+    out
 }
 
 /// A GET of `url`.
@@ -80,8 +106,9 @@ pub service artery.FetchControl {
 priv struct FetchFakeState {
     replies: Vec<(str, artery.Response, Vec<Vec<u8>>)>
     sent: Vec<artery.Request>
-    /// Opened bodies by id less one: what is left of each, and whether it is still open.
-    open: Vec<(Vec<Vec<u8>>, bool)>
+    /// Opened bodies by id less one: what is left of each, whether it is still open, and whether
+    /// it has been read from.
+    open: Vec<(Vec<Vec<u8>>, bool, bool)>
     unread: u64
 }
 
@@ -118,7 +145,7 @@ pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
         let id: u64 = 0
         std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
             got = fake_reply(mut st, req)
-            if got is .Some(r) { st.open.push((r.1.clone(), true)) }
+            if got is .Some(r) { st.open.push((r.1.clone(), true, false)) }
             id = st.open.len()
         }
         match got {
@@ -131,10 +158,10 @@ pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
         let ok: bool = false
         std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
             ok = id > 0 && id <= st.open.len() && st.open[id - 1].1
-            if ok && st.open[id - 1].0.len() > 0 {
+            if ok {
                 let left: Vec<Vec<u8>> = st.open[id - 1].0.clone()
-                piece = .Some(left[0].clone())
-                st.open[id - 1] = (left.slice(1, left.len()), true)
+                if left.len() > 0 { piece = .Some(left[0].clone()) }
+                st.open[id - 1] = (if left.len() > 0 { left.slice(1, left.len()) } else { [] }, true, true)
             }
         }
         if !ok { fail no_body() }
@@ -144,22 +171,24 @@ pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
         std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
             if id > 0 && id <= st.open.len() && st.open[id - 1].1 {
                 st.unread += st.open[id - 1].0.len()
-                st.open[id - 1] = ([], false)
+                st.open[id - 1] = ([], false, true)
             }
         }
     }
-    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError } {
+    fn rest(id: u64) -> artery.Rest fails { artery.BindingError } {
         let out: Vec<u8> = []
+        let begun: bool = false
         let ok: bool = false
         std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
             ok = id > 0 && id <= st.open.len() && st.open[id - 1].1
             if ok {
                 for p in st.open[id - 1].0 { for b in p { out.push(b) } }
-                st.open[id - 1] = ([], false)
+                begun = st.open[id - 1].2
+                st.open[id - 1] = ([], false, begun)
             }
         }
         if !ok { fail no_body() }
-        out
+        artery.Rest { begun, left: out }
     }
     fn reply(url: str, res: artery.Response) {
         let whole: Vec<Vec<u8>> = if res.body.len() == 0 { [] } else { [res.body.view_of().to_vec()] }

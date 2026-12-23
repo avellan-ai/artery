@@ -1,0 +1,59 @@
+/// The home page: what Artery is, and a little of it.
+namespace site
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Artery <span class="badge">Pre-alpha</span></h1>
+    <p class="lede">Cloudflare Workers in Blood.</p>
+    <p>Artery is a web framework for <a href="https://workers.cloudflare.com/">Cloudflare Workers</a> written in <a href="https://blood-lang.org/">Blood</a>. An app is a Blood service whose operations are its routes, a layer that implements them, and HTML templates the compiler checks. KV, R2, D1 and Durable Objects are services too, each with an in-memory version, so you can test the whole app natively before it runs anywhere.</p>
+    <ul class="features">
+      <li><strong>Templates checked when you compile.</strong> A misspelled field is a compile error, and every value is escaped for where it sits: text, attribute or URL.</li>
+      <li><strong>Typed routes.</strong> Path segments, query strings, forms, headers, cookies and JSON bodies arrive as typed parameters. Bad input is a 400 before your code runs.</li>
+      <li><strong>Bindings as services.</strong> Declare the operations you use; the Worker gets the real binding and your tests get memory.</li>
+      <li><strong>Durable Objects</strong> with SQLite storage, alarms and WebSockets, called through typed stubs.</li>
+      <li><strong>One CLI.</strong> <code>artery new</code>, <code>test</code>, <code>dev</code> and <code>deploy</code>.</li>
+    </ul>
+    <div class="note"><p>Artery and Blood are both pre-alpha: expect things to change between versions. Artery isn't published yet.</p></div>
+    <p><a href="/start">Get started</a> · <a href="/guide">Read the guide</a></p>
+
+    <h2>A template</h2>
+    <p>A struct is a template's data: <code>@artery.html</code> holds the markup, and each <code>{{name}}</code> is a field. <code>{{#each}}</code> and <code>{{#if}}</code> are the only control flow.</p>
+    {template}
+
+    <h2>Routes</h2>
+    <p>Routes are the operations of a service. Path parameters are typed (<code>/notes/seven</code> doesn't match <code>id: u64</code>, so it's a 404), and a route can return a template, text or a full response.</p>
+    {routes}
+
+    <h2>A KV namespace</h2>
+    <p>Each binding is a service of its own, named after the binding in your Worker's config. Code that needs <code>notes.Store</code> can reach that namespace and nothing else.</p>
+    {kv}
+
+    <h2>A Durable Object</h2>
+    <p>Every operation takes the object it runs on. Inside, the object's SQLite storage and its WebSockets are services; outside, routes call it through a typed stub.</p>
+    {object}
+    {object_routes}
+
+    <h2>Tests</h2>
+    <p>Tests run the real router natively, with every binding in memory. <code>artery test</code> runs them.</p>
+    {tests}
+    """)
+pub struct site.HomePage {
+    template: site.Code
+    routes: site.Code
+    kv: site.Code
+    object: site.Code
+    object_routes: site.Code
+    tests: site.Code
+}
+
+pub fn site.home_page() -> artery.Response {
+    let p = site.HomePage {
+        template: site.blood(s_hello_template()),
+        routes: site.blood_bare(s_hello_routes()),
+        kv: site.blood(s_notes_kv()),
+        object: site.blood(s_room_object()),
+        object_routes: site.blood_bare(s_room_routes()),
+        tests: site.blood(s_notes_test()),
+    }
+    site.page(.Home, "Artery: Cloudflare Workers in Blood", "Artery is a web framework for Cloudflare Workers written in Blood: typed routes, compile-checked templates, and bindings as services.", artery.render(p))
+}

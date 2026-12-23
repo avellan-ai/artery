@@ -1,0 +1,59 @@
+namespace site
+
+priv fn get(path: str) -> artery.Response needs { site.App } {
+    site.App.handle(artery.Request.of("GET", path))
+}
+
+priv fn is_page(res: artery.Response, status: u16, title: str) -> bool {
+    res.status == status
+        && res.headers.get("content-type") == .Some("text/html; charset=utf-8")
+        && res.text_body().starts_with("<!doctype html>")
+        && res.text_body().contains("<title>$title</title>")
+        && res.text_body().ends_with("</html>")
+}
+
+test "the pages render" {
+    provide { artery.Testing, site.App.Live } {
+        assert is_page(get("/"), 200, "Artery: Cloudflare Workers in Blood")
+        assert get("/").text_body().contains("<span class=\"a\">@derive</span>(artery.<span class=\"t\">Template</span>)")
+        assert get("/").headers.get("cache-control") == .Some("public, max-age=300")
+        assert is_page(get("/start"), 200, "Get started · Artery")
+        assert get("/start").text_body().contains("<a class=\"here\" href=\"/start\">Get started</a>")
+        assert is_page(get("/guide"), 200, "Guide · Artery")
+        assert get("/guide").text_body().contains("<li><a href=\"/guide/objects\">Durable Objects</a>:")
+        for t in site.topics() {
+            let res = get("/guide/${t.slug}")
+            assert is_page(res, 200, "${t.title} · Artery guide")
+            assert res.text_body().contains("<h1>${t.title}</h1>")
+        }
+        assert get("/guide/templates").text_body().contains("<a href=\"/guide/routes\">Routes →</a>")
+        assert get("/guide/testing").text_body().contains("<a href=\"/guide/objects\">← Durable Objects</a>")
+    }
+}
+
+test "anything else is a page that says so" {
+    provide { artery.Testing, site.App.Live } {
+        let res = get("/nope/<x>")
+        assert is_page(res, 404, "Not found · Artery")
+        assert res.text_body().contains("There's no page at <code>/nope/&lt;x&gt;</code>.")
+        assert is_page(get("/guide/nope"), 404, "Not found · Artery")
+        assert site.App.handle(artery.Request.of("POST", "/")).status == 405
+        let head = site.App.handle(artery.Request.of("HEAD", "/start"))
+        assert head.status == 200
+    }
+}
+
+test "every snippet is in its sample file, verbatim" {
+    provide { std.sys.SystemFs } {
+        for s in site.all_snippets() {
+            let text: str = std.sys.Fs.read_text(s.file)?
+            assert text.contains(s.src)
+        }
+    }
+}
+
+test "highlighting escapes and marks" {
+    let h = site.highlight("let x: str = \"<b>\" // hi & bye\n@artery.get(\"/\")", " let ")
+    assert h.as_str() == "<span class=\"k\">let</span> x: str = <span class=\"s\">&quot;&lt;b&gt;&quot;</span> <span class=\"c\">// hi &amp; bye</span>\n<span class=\"a\">@artery.get</span>(<span class=\"s\">&quot;/&quot;</span>)"
+    assert site.highlight("npx artery dev  # local", "").as_str() == "npx artery dev  <span class=\"c\"># local</span>"
+}

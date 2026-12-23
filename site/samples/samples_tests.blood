@@ -1,0 +1,39 @@
+namespace samples
+
+priv fn form(path: str, body: str) -> artery.Request {
+    let r = artery.Request { method: "POST", url: "http://localhost$path", body: std.bytes.of_str(body) }
+    r.headers.set("content-type", "application/x-www-form-urlencoded")
+    r
+}
+
+test "hello: template, path and query parameters" {
+    provide { artery.Testing, hello.App.Live } {
+        let page = hello.App.handle(artery.Request.of("GET", "/hello/ada")).text_body()
+        assert page.contains("<h1>Hello, ada!</h1>") && page.contains("<p>Welcome back.</p>")
+        assert page.contains("<li><a href=\"/tags/blood\">blood</a></li>")
+        assert hello.App.handle(artery.Request.of("GET", "/hello/%3Cb%3E")).text_body().contains("<h1>Hello, &lt;b&gt;!</h1>")
+        assert hello.App.handle(artery.Request.of("GET", "/notes/7")).text_body() == "note number 7\n"
+        assert hello.App.handle(artery.Request.of("GET", "/notes/seven")).status == 404
+        assert hello.App.handle(artery.Request.of("GET", "/search?q=kv&page=2")).text_body() == "kv, page 2\n"
+        assert hello.App.handle(artery.Request.of("GET", "/search?q=kv")).text_body() == "kv, page 1\n"
+        assert hello.App.handle(artery.Request.of("GET", "/search")).status == 400
+    }
+}
+
+test "notes: a form post saves to KV" {
+    provide { artery.Testing, notes.Store.Memory, notes.App.Live } {
+        let res = notes.App.handle(form("/notes/today", "text=buy+milk"))
+        assert res.status == 303 && res.headers.get("location") == .Some("/notes/today")
+        assert notes.Store.get("note:today")? == .Some("buy milk")
+    }
+}
+
+test "room: posts go to the object's SQL, counts to its storage" {
+    provide { artery.Testing, chat.Room.Live, chat.App.Live } {
+        let res = chat.App.handle(form("/rooms/lobby", "who=ada&text=hello"))
+        assert res.status == 200
+        assert artery.StorageControl.sql_log().contains("INSERT INTO messages (who, text) VALUES (?, ?) [\"ada\", \"hello\"]")
+        assert chat.Room.count(chat.Room.named("lobby"))? == 1 && chat.Room.count(chat.Room.named("lobby"))? == 2
+        assert chat.Room.count(chat.Room.named("attic"))? == 1
+    }
+}

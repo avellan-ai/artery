@@ -1,0 +1,89 @@
+/// Get started: install, make an app, test it, run it, deploy it.
+namespace site
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Get started</h1>
+    <p class="lede">From nothing to a Worker on Cloudflare.</p>
+    <div class="note"><p>Artery is pre-alpha, on a pre-alpha language. Artery isn't published yet; these steps use a copy of it, whose command-line tool is <code>bin/artery.mjs</code>.</p></div>
+
+    <h2>What you need</h2>
+    <ul>
+      <li><a href="https://blood-lang.org/">Blood</a> 0.0.19, installed as its site describes (it goes in <code>~/.blood</code>).</li>
+      <li>Clang 16 or newer, which Blood builds with.</li>
+      <li>Node 24, for the command-line tool and Cloudflare's <code>cf</code>.</li>
+      <li>A Cloudflare account, to deploy.</li>
+    </ul>
+
+    <h2>1. Make an app</h2>
+    {make}
+    <p>That writes:</p>
+    <table>
+      <tr><td><code>app/app.blood</code></td><td>The routes, the layer that implements them, the templates, and a KV namespace and an R2 bucket as services.</td></tr>
+      <tr><td><code>app/app_tests.blood</code></td><td>Tests that send requests through the real router.</td></tr>
+      <tr><td><code>cloudflare.config.ts</code></td><td>The Worker's name, variables and bindings.</td></tr>
+      <tr><td><code>package.json</code></td><td>Its <code>"artery"</code> section names the Blood package, the routes service and its layer.</td></tr>
+      <tr><td><code>workspace.blood</code></td><td>The Blood workspace: <code>app/</code>, plus what the tool writes to <code>.artery/</code>.</td></tr>
+    </table>
+
+    <h2>2. Test it</h2>
+    {tests}
+    <p>Tests run natively, with every binding in memory, so they need no network and no Cloudflare account.</p>
+
+    <h2>3. Run it locally</h2>
+    {dev}
+    <p>This builds the Worker (<code>build/app.wasm</code> and <code>build/worker.js</code>) and serves it with <code>cf dev</code> on a local copy of the Workers runtime, with KV, R2 and D1 simulated. Edit anything in <code>app/</code> and it rebuilds; if the build fails, the last good one keeps running and the error is printed.</p>
+
+    <h2>4. Bindings</h2>
+    <p>The Worker's bindings live in <code>cloudflare.config.ts</code>, and each KV namespace, R2 bucket or D1 database is a service in <code>app/</code> with the same name (see <a href="/guide/bindings">Bindings</a>).</p>
+    {config}
+    <p><code>artery build</code> checks that every <code>@artery.binding("NAME")</code> in <code>app/</code> is in the config, as the right kind, and says what to add when one isn't. Before deploying, create the real namespace or bucket and put its id or name in the config.</p>
+
+    <h2>5. Deploy</h2>
+    {deploy}
+    <p><code>artery deploy</code> builds, then runs <code>cf deploy</code>. The Worker's name comes from <code>cloudflare.config.ts</code>; the first deploy creates it, at <code>https://&lt;name&gt;.&lt;your subdomain&gt;.workers.dev</code> unless you give it a route.</p>
+
+    <h2>The commands</h2>
+    <table>
+      <tr><td><code>artery new &lt;dir&gt;</code></td><td>Make a new app.</td></tr>
+      <tr><td><code>artery test [args]</code></td><td>Run the app's tests natively (<code>blood test</code>).</td></tr>
+      <tr><td><code>artery build [--debug]</code></td><td>Build <code>build/app.wasm</code> and <code>build/worker.js</code>. <code>--debug</code> keeps function names, for profiles.</td></tr>
+      <tr><td><code>artery dev [args]</code></td><td>Build, run <code>cf dev</code>, and rebuild when <code>app/</code> changes.</td></tr>
+      <tr><td><code>artery deploy [args]</code></td><td>Build, then <code>cf deploy</code>.</td></tr>
+    </table>
+    <p>Next: the <a href="/guide">guide</a>, starting with <a href="/guide/templates">templates</a>.</p>
+    """)
+pub struct site.StartPage {
+    make: site.Code
+    tests: site.Code
+    dev: site.Code
+    config: site.Code
+    deploy: site.Code
+}
+
+pub fn site.start_page() -> artery.Response {
+    let p = site.StartPage {
+        make: site.shell("node path/to/artery/bin/artery.mjs new hello\ncd hello\nnpm install"),
+        tests: site.shell("npx artery test"),
+        dev: site.shell("npx artery dev      # http://localhost:8787"),
+        config: site.file("cloudflare.config.ts", CONFIG_TS),
+        deploy: site.shell("npx cf auth login   # once: sign in to Cloudflare\nnpx artery deploy"),
+    }
+    site.page(.Start, "Get started · Artery", "Install Blood, make an Artery app, test it, run it locally and deploy it to Cloudflare.", artery.render(p))
+}
+
+priv const CONFIG_TS: str = r#"import { bindings, defineConfig } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "hello",
+    compatibilityDate: "2026-12-23",
+    // Written by artery build: the JS shim plus build/app.wasm.
+    entrypoint: "./build/worker.js",
+    env: {
+      GREETING: bindings.text("Hello from hello"),   // artery.Vars.get("GREETING")
+      NOTES: bindings.kv({ id: "<namespace id>" }),  // @artery.binding("NOTES")
+      FILES: bindings.r2({ name: "hello-files" }),   // @artery.binding("FILES")
+    },
+  },
+});"#

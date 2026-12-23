@@ -1,0 +1,309 @@
+/// The code samples the pages show. Each is a verbatim piece of a file in samples/, which
+/// `artery test` compiles and runs; the site's tests check every piece is still there.
+/// After changing a sample, copy the changed lines here.
+namespace site
+
+pub struct site.Snippet {
+    pub file: str
+    pub src: str
+}
+
+priv fn s_hello_template() -> site.Snippet {
+    site.Snippet { file: "samples/hello.blood", src: r##"@derive(artery.Template)
+@artery.html("""
+    <main>
+      <h1>Hello, {name}!</h1>
+      {#if admin}<p>Welcome back.</p>{/if}
+      <ul>{#each tags as t}<li><a href="/tags/{t}">{t}</a></li>{/each}</ul>
+    </main>
+    """)
+pub struct HelloPage {
+    name: str
+    admin: bool
+    tags: Vec<str>
+}"## }
+}
+
+priv fn s_hello_routes() -> site.Snippet {
+    site.Snippet { file: "samples/hello.blood", src: r##"@derive(artery.Routes)
+pub service hello.App {
+    @artery.get("/hello/{name}")
+    fn hello(name: str) -> HelloPage
+
+    @artery.get("/notes/{id}")
+    fn note(id: u64) -> str
+
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>) -> str
+}
+
+pub layer hello.App.Live: hello.App {
+    fn hello(name: str) -> HelloPage {
+        HelloPage { name: name.clone(), admin: name == "ada", tags: ["blood", "workers"] }
+    }
+
+    fn note(id: u64) -> str { "note number $id\n" }
+
+    fn search(q: str, page: Option<u64>) -> str { "$q, page ${page ?? 1}\n" }
+}"## }
+}
+
+priv fn s_notes_kv() -> site.Snippet {
+    site.Snippet { file: "samples/notes.blood", src: r##"@derive(artery.Kv) @artery.binding("NOTES")
+pub service notes.Store {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
+@derive(artery.Routes)
+pub service notes.App {
+    @artery.get("/visits")
+    fn visits() -> str fails { artery.BindingError }
+
+    @artery.post("/notes/{key}")
+    fn save(key: str, @artery.from(form) text: str) -> artery.Response fails { artery.BindingError }
+}
+
+pub layer notes.App.Live: notes.App needs { notes.Store } {
+    fn visits() -> str fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(notes.Store.get("visits")? ?? "0") ?? 0) + 1
+        notes.Store.put("visits", "$n")?
+        "visit $n\n"
+    }
+
+    fn save(key: str, text: str) -> artery.Response fails { artery.BindingError } {
+        notes.Store.put("note:$key", text)?
+        artery.Response.redirect("/notes/${artery.url_encode(key)}")
+    }
+}"## }
+}
+
+priv fn s_notes_test() -> site.Snippet {
+    site.Snippet { file: "samples/notes.blood", src: r##"test "visits count up" {
+    provide { artery.Testing, notes.Store.Memory, notes.App.Live } {
+        assert notes.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 1\n"
+        assert notes.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 2\n"
+    }
+}"## }
+}
+
+priv fn s_room_object() -> site.Snippet {
+    site.Snippet { file: "samples/room.blood", src: r##"@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service chat.Room {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError };
+    fn count(room: artery.Durable) -> u64 fails { artery.BindingError };
+}
+
+pub layer chat.Room.Live: chat.Room needs { artery.Storage, artery.Sockets } {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError } {
+        let _ = room.exec("CREATE TABLE IF NOT EXISTS messages (who TEXT, text TEXT)", [])?
+        let r = room.exec("INSERT INTO messages (who, text) VALUES (?, ?)", [
+            artery.Value.Text { value: who.clone() }, artery.Value.Text { value: text.clone() },
+        ])?
+        room.broadcast("$who: $text")?
+        r.last_row_id.to_u64()
+    }
+
+    fn count(room: artery.Durable) -> u64 fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(room.get("count")? ?? "0") ?? 0) + 1
+        room.put("count", "$n")?
+        n
+    }
+}"## }
+}
+
+priv fn s_room_routes() -> site.Snippet {
+    site.Snippet { file: "samples/room.blood", src: r##"pub layer chat.App.Live: chat.App needs { chat.Room } {
+    fn post(name: str, who: str, text: str) -> str fails { artery.BindingError } {
+        let n: u64 = chat.Room.post(chat.Room.named(name), who, text)?
+        "message $n\n"
+    }
+
+    // A WebSocket to the room: it gets every message the room broadcasts.
+    fn live(name: str) -> artery.Response {
+        artery.websocket(chat.Room.named(name))
+    }
+}"## }
+}
+
+priv fn s_pages_layout() -> site.Snippet {
+    site.Snippet { file: "samples/pages.blood", src: r##"@derive(artery.Template)
+@artery.html("""
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>{title}</title></head>
+    <body>{content}</body>
+    </html>
+    """)
+pub struct Layout {
+    title: str
+    content: artery.SafeHtml
+}"## }
+}
+
+priv fn s_pages_parts() -> site.Snippet {
+    site.Snippet { file: "samples/pages.blood", src: r##"@derive(artery.Template)
+@artery.html(r#"<a class="tag" href="/tags/{slug}">{label}</a>"#)
+pub struct TagLink {
+    slug: str
+    label: str
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <article>
+      <h1>{title}</h1>
+      <p>{#each tags as t}{t} {/each}</p>
+      {#if draft}<em>Draft</em>{:else}<a href="{source}">Source</a>{/if}
+    </article>
+    """)
+pub struct PostPage {
+    title: str
+    tags: Vec<TagLink>
+    draft: bool
+    source: str
+}"## }
+}
+
+priv fn s_pages_page() -> site.Snippet {
+    site.Snippet { file: "samples/pages.blood", src: r##"/// Every page goes through the layout.
+pub fn pages.page(title: str, move content: artery.SafeHtml) -> artery.Response {
+    artery.Response.html(200, artery.render(Layout { title: title.clone(), content }))
+}"## }
+}
+
+priv fn s_pages_builder() -> site.Snippet {
+    site.Snippet { file: "samples/pages.blood", src: r##"/// The same kind of markup, built in code.
+pub fn pages.tag_list(tags: Vec<str>) -> artery.SafeHtml {
+    let h = artery.Html.new()
+    h.ul(class: "tags") { h =>
+        for t in tags {
+            h.li(.{}) { h => h.a(href: "/tags/${artery.url_encode(t)}") { h => h.text(t) } }
+        }
+    }
+    h.finish()
+}"## }
+}
+
+priv fn s_params_routes() -> site.Snippet {
+    site.Snippet { file: "samples/params.blood", src: r##"@derive(artery.Routes)
+pub service params.App {
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>,
+              @artery.from(header) accept_language: Option<str>) -> str
+
+    @artery.get("/tags")
+    fn tags(@artery.from(query) tag: Vec<str>, @artery.from(query) draft: bool) -> str
+
+    @artery.post("/notes")
+    fn add(@artery.from(form) title: str, @artery.from(form) body: Option<str>) -> artery.Response
+
+    @artery.post("/api/notes")
+    fn add_json(@artery.from(json) note: params.NoteIn, @artery.from("x-tenant", header) tenant: str) -> str
+
+    @artery.get("/me")
+    fn me(@artery.from(cookie) sid: str) -> str
+
+    @artery.get("/files/{*path}")
+    fn file(path: str) -> str fails { params.Gone }
+}"## }
+}
+
+priv fn s_params_fail() -> site.Snippet {
+    site.Snippet { file: "samples/params.blood", src: r##"/// A failure a route may declare; `response` says what the client gets.
+pub struct params.Gone {
+    pub what: str
+}
+
+impl artery.Fail for params.Gone {
+    fn response(e: Self) -> artery.Response {
+        artery.Response.text(410, "gone: ${e.what}\n")
+    }
+}"## }
+}
+
+priv fn s_notes_service() -> site.Snippet {
+    site.Snippet { file: "samples/notes.blood", src: r##"@derive(artery.Kv) @artery.binding("NOTES")
+pub service notes.Store {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}"## }
+}
+
+priv fn s_store_services() -> site.Snippet {
+    site.Snippet { file: "samples/store.blood", src: r##"@derive(artery.R2) @artery.binding("FILES")
+pub service store.Files {
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn serve(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
+}
+
+@derive(artery.D1) @artery.binding("DB")
+pub service store.Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}"## }
+}
+
+priv fn s_store_layer() -> site.Snippet {
+    site.Snippet { file: "samples/store.blood", src: r##"pub layer store.App.Live: store.App needs { store.Files, store.Db } {
+    /// Streams the object, with ETags, 304s and ranges; a 404 when it isn't there.
+    fn file(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError } {
+        store.Files.serve(req, key)?
+    }
+
+    fn item(id: i64) -> artery.Response fails { artery.BindingError } {
+        let rows = store.Db.query("SELECT name FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
+        if rows.len() == 0 { return artery.Response.not_found() }
+        artery.Response.text(200, "${rows[0].text("name")}\n")
+    }
+}"## }
+}
+
+priv fn s_store_test() -> site.Snippet {
+    site.Snippet { file: "samples/store.blood", src: r##"test "files from R2, items from D1" {
+    provide { artery.Testing, store.Files.Memory, store.Db.Memory, store.App.Live } {
+        let _ = store.Files.put("a.txt", b"hello", "text/plain")?
+        assert store.App.handle(artery.Request.of("GET", "/files/a.txt")).text_body() == "hello"
+        assert store.App.handle(artery.Request.of("GET", "/files/b.txt")).status == 404
+        artery.D1Control.answer("SELECT name FROM items WHERE id = ?",
+            [artery.Row.of(["name"], [artery.Value.Text { value: "lamp" }])])
+        assert store.App.handle(artery.Request.of("GET", "/items/3")).text_body() == "lamp\n"
+        assert artery.D1Control.log().contains("SELECT name FROM items WHERE id = ? [3]")
+    }
+}"## }
+}
+
+priv fn s_tests_form() -> site.Snippet {
+    site.Snippet { file: "samples/samples_tests.blood", src: r##"priv fn form(path: str, body: str) -> artery.Request {
+    let r = artery.Request { method: "POST", url: "http://localhost$path", body: std.bytes.of_str(body) }
+    r.headers.set("content-type", "application/x-www-form-urlencoded")
+    r
+}
+
+test "hello: template, path and query parameters" {
+    provide { artery.Testing, hello.App.Live } {
+        let page = hello.App.handle(artery.Request.of("GET", "/hello/ada")).text_body()
+        assert page.contains("<h1>Hello, ada!</h1>") && page.contains("<p>Welcome back.</p>")
+        assert page.contains("<li><a href=\"/tags/blood\">blood</a></li>")
+        assert hello.App.handle(artery.Request.of("GET", "/hello/%3Cb%3E")).text_body().contains("<h1>Hello, &lt;b&gt;!</h1>")
+        assert hello.App.handle(artery.Request.of("GET", "/notes/7")).text_body() == "note number 7\n"
+        assert hello.App.handle(artery.Request.of("GET", "/notes/seven")).status == 404
+        assert hello.App.handle(artery.Request.of("GET", "/search?q=kv&page=2")).text_body() == "kv, page 2\n"
+        assert hello.App.handle(artery.Request.of("GET", "/search?q=kv")).text_body() == "kv, page 1\n"
+        assert hello.App.handle(artery.Request.of("GET", "/search")).status == 400
+    }
+}
+
+test "notes: a form post saves to KV" {
+    provide { artery.Testing, notes.Store.Memory, notes.App.Live } {
+        let res = notes.App.handle(form("/notes/today", "text=buy+milk"))
+        assert res.status == 303 && res.headers.get("location") == .Some("/notes/today")
+        assert notes.Store.get("note:today")? == .Some("buy milk")
+    }
+}"## }
+}
+
+/// Every snippet, for the tests.
+pub fn site.all_snippets() -> Vec<site.Snippet> {
+    [s_hello_template(), s_hello_routes(), s_notes_kv(), s_notes_test(), s_room_object(), s_room_routes(), s_pages_layout(), s_pages_parts(), s_pages_page(), s_pages_builder(), s_params_routes(), s_params_fail(), s_notes_service(), s_store_services(), s_store_layer(), s_store_test(), s_tests_form()]
+}

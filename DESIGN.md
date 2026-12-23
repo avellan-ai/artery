@@ -289,6 +289,8 @@ A compile error reads like this (from `blood check`; fixtures in `tests/refusals
 - **One-line templates:** `"""` needs a newline after it; use `r#"..."#` for one-liners.
   Multi-line templates keep their newlines and inner indentation in the output.
 - Attribute strings are capped at 64 KiB (`std.meta.MAX_ATTR_TEXT_BYTES`).
+- Templates may hold any UTF-8 (text, attribute values, raw text); the scanner steps whole
+  characters (it used to slice single bytes, which refused `·` or `→` with `utf8_boundary`).
 - `artery.Html.static_markup` must be `pub` for derived code to call it, so it's a soft seal
   (documented as "for derived code"), like pkg/http's `raw`. `SafeHtml` itself is sealed:
   only `Html.finish` and the explicit `SafeHtml.trusted` make one.
@@ -315,29 +317,42 @@ not depended on: pkg/http brings net/tls capabilities and wasm support is unknow
 
 ## Bindings
 
-Every binding is a service a layer names in `needs`, with a `.Live` layer (in `artery_host`, over
-the shim's JSPI imports) and a test layer (in `artery`). The binding name is the Worker env name.
+Each KV namespace, R2 bucket or D1 database is a service of the app's own, declared with the
+Worker binding it stands for and the operations it uses; the derive writes a `.Live` layer (over
+`artery.KvHost` / `R2Host` / `D1Host`, which `artery_host` implements with the shim's JSPI
+imports) and a `.Memory` layer (over the test stores in `artery.Testing`):
+
+```blood
+@derive(artery.D1) @artery.binding("DB")
+pub service Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+fn item(id: i64) -> artery.Response needs { Db } fails { artery.BindingError } {
+    let rows = Db.query("SELECT id, name, price FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
+    if rows.len() == 0 { return artery.Response.not_found() }
+    artery.Response.json(200, "{\"name\":\"${rows[0].text("name")}\"}")
+}
+```
+
+| Kind | Operations a service may declare | Test layer |
+|---|---|---|
+| `@derive(artery.Kv)` | `get(key) -> Option<str>`, `put`, `put_with(key, value, artery.KvPut)`, `delete`, `list(artery.KvList) -> artery.KvPage` | `X.Memory` (`artery.KvMemory.Store`) |
+| `@derive(artery.R2)` | `get(key) -> Option<artery.Object>`, `put(key, body: [u8], content_type) -> artery.ObjectInfo`, `head`, `delete`, `list`, `serve(req, key)` | `X.Memory` |
+| `@derive(artery.D1)` | `query(sql, params: Vec<artery.Value>) -> Vec<artery.Row>`, `run(..) -> artery.D1Run { changes, last_row_id }` | `X.Memory` (`artery.D1Memory.Fake` + `artery.D1Control.answer(sql, rows)` / `.log()`) |
+
+Outgoing fetch and variables stay single services:
 
 | Service | Operations | Test layer |
 |---|---|---|
-| `artery.Kv` | `get(binding, key) -> Option<str>`, `put`, `delete` | `artery.Kv.Memory` |
-| `artery.D1` | `query(binding, sql, params: Vec<artery.Value>) -> Vec<artery.Row>`, `run(..) -> artery.D1Run { changes, last_row_id }` | `artery.D1.Fake` + `artery.D1Control.answer(sql, rows)` / `.log()` |
-| `artery.R2` | `get(binding, key) -> Option<artery.Object>`, `put(binding, key, body: [u8], content_type)`, `delete` | `artery.R2.Memory` |
 | `artery.Fetch` | `send(artery.Request) -> artery.Response` (and `artery.fetch_url(url)`) | `artery.Fetch.Fake` + `artery.FetchControl.reply(url, res)` / `.sent()` |
 | `artery.Vars` | `get(name) -> Option<str>` | `artery.Vars.Memory` + `artery.VarsControl.set` |
 
 All fail with `artery.BindingError { binding, reason }`. `artery.Value` is `Null | Int | Real | Text |
 Blob`; `artery.Row` has `.get(col)`, `.text(col)`, `.int(col)`, `.is_null(col)`.
 
-```blood
-fn d1(id: i64) -> artery.Response fails { artery.BindingError } {
-    let rows = artery.D1.query("DB", "SELECT id, name, price FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
-    if rows.len() == 0 { return artery.Response.not_found() }
-    artery.Response.json(200, "{\"name\":\"${rows[0].text("name")}\"}")
-}
-```
-
-`artery.D1.Fake` is not a SQL engine: a test sets the rows a given statement answers and checks
+`artery.D1Memory.Fake` is not a SQL engine: a test sets the rows a given statement answers and checks
 the log of what ran (`SELECT ... WHERE id = ? [3]`). Real SQL runs under `artery dev`.
 
 Bundles: `artery.Testing` (every test layer) for tests, `artery.host.Worker` (`artery.host.Sys` and
@@ -555,6 +570,7 @@ tests/refusals/ compile-fail fixtures + check.sh
 examples/notes/ a KV app with tests (its worker/ entry is hand-written; run with js/dev.mjs)
 examples/chat/  chat rooms as Durable Objects (SQL, KV, alarms, WebSockets)
 examples/bench/ the deployed bench app, its JS twin, load.mjs and cpu.mjs
+site/           the project site, an Artery app (Worker `artery`); samples/ is the code it shows
 ```
 
 ## Measured on Cloudflare

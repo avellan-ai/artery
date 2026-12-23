@@ -1,0 +1,46 @@
+/// A Durable Object: one chat room per name, its messages in the object's SQLite storage.
+namespace chat
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service chat.Room {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError };
+    fn count(room: artery.Durable) -> u64 fails { artery.BindingError };
+}
+
+pub layer chat.Room.Live: chat.Room needs { artery.Storage, artery.Sockets } {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError } {
+        let _ = room.exec("CREATE TABLE IF NOT EXISTS messages (who TEXT, text TEXT)", [])?
+        let r = room.exec("INSERT INTO messages (who, text) VALUES (?, ?)", [
+            artery.Value.Text { value: who.clone() }, artery.Value.Text { value: text.clone() },
+        ])?
+        room.broadcast("$who: $text")?
+        r.last_row_id.to_u64()
+    }
+
+    fn count(room: artery.Durable) -> u64 fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(room.get("count")? ?? "0") ?? 0) + 1
+        room.put("count", "$n")?
+        n
+    }
+}
+
+@derive(artery.Routes)
+pub service chat.App {
+    @artery.post("/rooms/{name}")
+    fn post(name: str, @artery.from(form) who: str, @artery.from(form) text: str) -> str fails { artery.BindingError }
+
+    @artery.get("/rooms/{name}/live")
+    fn live(name: str) -> artery.Response
+}
+
+pub layer chat.App.Live: chat.App needs { chat.Room } {
+    fn post(name: str, who: str, text: str) -> str fails { artery.BindingError } {
+        let n: u64 = chat.Room.post(chat.Room.named(name), who, text)?
+        "message $n\n"
+    }
+
+    // A WebSocket to the room: it gets every message the room broadcasts.
+    fn live(name: str) -> artery.Response {
+        artery.websocket(chat.Room.named(name))
+    }
+}

@@ -13,6 +13,13 @@ layers so the whole app is tested natively.
     """)
 pub struct HelloPage { name: str }
 
+/// The KV namespace bound as KV: list the operations you use; .Live and .Memory are derived.
+@derive(artery.Kv) @artery.binding("KV")
+pub service hello.Counts {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
 @derive(artery.Routes)
 pub service hello.App {
     @artery.get("/hello/{name}")
@@ -25,18 +32,18 @@ pub service hello.App {
     fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>) -> str
 }
 
-pub layer hello.App.Live: hello.App needs { artery.Kv } {
+pub layer hello.App.Live: hello.App needs { hello.Counts } {
     fn hello(name: str) -> HelloPage { HelloPage { name: name.clone() } }
     fn visits() -> str fails { artery.BindingError } {
-        let n: u64 = (std.num.parse_u64(artery.Kv.get("KV", "n")? ?? "0") ?? 0) + 1
-        artery.Kv.put("KV", "n", "$n")?
+        let n: u64 = (std.num.parse_u64(hello.Counts.get("n")? ?? "0") ?? 0) + 1
+        hello.Counts.put("n", "$n")?
         "visit $n\n"
     }
     fn search(q: str, page: Option<u64>) -> str { "$q, page ${page ?? 1}\n" }
 }
 
 test "visits count up" {
-    provide { artery.Testing, hello.App.Live } {
+    provide { artery.Testing, hello.Counts.Memory, hello.App.Live } {
         assert hello.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 1\n"
     }
 }
@@ -87,5 +94,20 @@ sh tests/refusals/check.sh       # templates and routes that must not compile (p
 
 `artery/` is the framework, `artery_host/` the Worker side, `js/shim.mjs` the JS host, `bin/` the
 CLI, `template/` what `artery new` writes, `examples/` a notes app, chat rooms on Durable
-Objects, and the Cloudflare bench.
+Objects, and the Cloudflare bench, and `site/` the project site.
 [DESIGN.md](DESIGN.md) has the details, measurements and open problems.
+
+## The site
+
+`site/` is Artery's own site, an Artery app: <https://artery.matthew-51c.workers.dev/> (the
+Worker `artery`). `app/` has the layout, pages and routes; `samples/` holds the code the pages
+show as real files, which `artery test` compiles and runs, and a site test checks every snippet in
+`app/snippets.blood` is still verbatim in its sample file (copy changed lines over by hand).
+
+```sh
+cd site
+npm install
+npx artery test      # the site's tests and the samples'
+npx artery dev       # http://localhost:8787
+npx artery deploy    # cf deploy to the artery Worker (cf must be signed in: npx cf auth login)
+```

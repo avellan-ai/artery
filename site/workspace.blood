@@ -1,0 +1,3 @@
+// app/ is the site; samples/ holds the code samples it shows (compiled and tested, so they
+// stay true to the API); .artery/ is written by artery.
+Workspace { members: ["app", "samples", ".artery/artery", ".artery/artery_host", ".artery/worker"] }

@@ -1,0 +1,48 @@
+/// An R2 bucket and a D1 database as services.
+namespace store
+
+@derive(artery.R2) @artery.binding("FILES")
+pub service store.Files {
+    fn put(key: str, body: [u8], content_type: str) -> artery.ObjectInfo fails { artery.BindingError };
+    fn serve(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError };
+}
+
+@derive(artery.D1) @artery.binding("DB")
+pub service store.Db {
+    fn query(sql: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    fn run(sql: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+}
+
+@derive(artery.Routes)
+pub service store.App {
+    @artery.get("/files/{*key}")
+    fn file(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError }
+
+    @artery.get("/items/{id}")
+    fn item(id: i64) -> artery.Response fails { artery.BindingError }
+}
+
+pub layer store.App.Live: store.App needs { store.Files, store.Db } {
+    /// Streams the object, with ETags, 304s and ranges; a 404 when it isn't there.
+    fn file(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError } {
+        store.Files.serve(req, key)?
+    }
+
+    fn item(id: i64) -> artery.Response fails { artery.BindingError } {
+        let rows = store.Db.query("SELECT name FROM items WHERE id = ?", [artery.Value.Int { value: id }])?
+        if rows.len() == 0 { return artery.Response.not_found() }
+        artery.Response.text(200, "${rows[0].text("name")}\n")
+    }
+}
+
+test "files from R2, items from D1" {
+    provide { artery.Testing, store.Files.Memory, store.Db.Memory, store.App.Live } {
+        let _ = store.Files.put("a.txt", b"hello", "text/plain")?
+        assert store.App.handle(artery.Request.of("GET", "/files/a.txt")).text_body() == "hello"
+        assert store.App.handle(artery.Request.of("GET", "/files/b.txt")).status == 404
+        artery.D1Control.answer("SELECT name FROM items WHERE id = ?",
+            [artery.Row.of(["name"], [artery.Value.Text { value: "lamp" }])])
+        assert store.App.handle(artery.Request.of("GET", "/items/3")).text_body() == "lamp\n"
+        assert artery.D1Control.log().contains("SELECT name FROM items WHERE id = ? [3]")
+    }
+}

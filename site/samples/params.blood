@@ -1,0 +1,83 @@
+/// Where route parameters come from, and a failure type of the app's own.
+namespace params
+
+@derive(std.Json)
+pub struct params.NoteIn {
+    pub title: str
+    pub stars: u64
+}
+
+/// A failure a route may declare; `response` says what the client gets.
+pub struct params.Gone {
+    pub what: str
+}
+
+impl artery.Fail for params.Gone {
+    fn response(e: Self) -> artery.Response {
+        artery.Response.text(410, "gone: ${e.what}\n")
+    }
+}
+
+@derive(artery.Routes)
+pub service params.App {
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>,
+              @artery.from(header) accept_language: Option<str>) -> str
+
+    @artery.get("/tags")
+    fn tags(@artery.from(query) tag: Vec<str>, @artery.from(query) draft: bool) -> str
+
+    @artery.post("/notes")
+    fn add(@artery.from(form) title: str, @artery.from(form) body: Option<str>) -> artery.Response
+
+    @artery.post("/api/notes")
+    fn add_json(@artery.from(json) note: params.NoteIn, @artery.from("x-tenant", header) tenant: str) -> str
+
+    @artery.get("/me")
+    fn me(@artery.from(cookie) sid: str) -> str
+
+    @artery.get("/files/{*path}")
+    fn file(path: str) -> str fails { params.Gone }
+}
+
+pub layer params.App.Live: params.App {
+    fn search(q: str, page: Option<u64>, accept_language: Option<str>) -> str {
+        "$q, page ${page ?? 1}, in ${accept_language ?? "any language"}\n"
+    }
+
+    fn tags(tag: Vec<str>, draft: bool) -> str {
+        "${std.text.join(tag, "+")}${if draft { " (drafts)" } else { "" }}\n"
+    }
+
+    fn add(title: str, body: Option<str>) -> artery.Response {
+        artery.Response.text(201, "$title: ${body ?? ""}\n")
+    }
+
+    fn add_json(note: params.NoteIn, tenant: str) -> str { "$tenant: ${note.title} (${note.stars})\n" }
+
+    fn me(sid: str) -> str { "session $sid\n" }
+
+    fn file(path: str) -> str fails { params.Gone } {
+        if path.starts_with("old/") { fail params.Gone { what: path.clone() } }
+        "file $path\n"
+    }
+}
+
+test "parameters from everywhere" {
+    provide { artery.Testing, params.App.Live } {
+        let s = artery.Request.of("GET", "/search?q=kv")
+        s.headers.set("accept-language", "fr")
+        assert params.App.handle(s).text_body() == "kv, page 1, in fr\n"
+        assert params.App.handle(artery.Request.of("GET", "/search?q=kv&page=two")).status == 400
+        assert params.App.handle(artery.Request.of("GET", "/tags?tag=a&tag=b&draft")).text_body() == "a+b (drafts)\n"
+        let j = artery.Request { method: "POST", url: "http://localhost/api/notes", body: b"{\"title\":\"hi\",\"stars\":3}" }
+        j.headers.set("x-tenant", "acme")
+        assert params.App.handle(j).text_body() == "acme: hi (3)\n"
+        let c = artery.Request.of("GET", "/me")
+        c.headers.set("cookie", "theme=dark; sid=42")
+        assert params.App.handle(c).text_body() == "session 42\n"
+        assert params.App.handle(artery.Request.of("GET", "/files/a/b.txt")).text_body() == "file a/b.txt\n"
+        assert params.App.handle(artery.Request.of("GET", "/files/old/x")).status == 410
+        assert params.App.handle(artery.Request.of("DELETE", "/me")).status == 405
+    }
+}

@@ -104,6 +104,14 @@ priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z
 priv fn is_ident(c: u8) -> bool { is_alpha(c) || (c >= '0' && c <= '9') || c == '_' }
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
 
+/// Where the UTF-8 character starting at byte `i` ends.
+priv fn char_end(src: str, i: u64) -> u64 {
+    let j: u64 = i + 1
+    if src.byte(i) < 0x80 { return j }
+    while j < src.len() && src.byte(j) >= 0x80 && src.byte(j) < 0xC0 { j += 1 }
+    j
+}
+
 priv fn is_void(tag: str) -> bool {
     tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" || tag == "hr"
         || tag == "img" || tag == "input" || tag == "link" || tag == "meta" || tag == "source"
@@ -172,7 +180,8 @@ priv fn end_tag(mut st: Scan, gt: u64) fails { artery.TplError } {
 /// step starts, adding what it read to the pending text.
 priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
     let c: u8 = src.byte(i)
-    let next: u64 = i + 1
+    // a whole character: text and attribute values may hold any UTF-8
+    let next: u64 = char_end(src, i)
     match st.mode {
         Mode.Text => {
             if c == '<' {
@@ -190,7 +199,7 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
             if c == '/' {
                 st.closing = true
             } else if is_alpha(c) {
-                st.tag = src[i..i + 1].clone()
+                st.tag = src[i..next].clone()
                 st.mode = Mode.TagName
             } else {
                 fail tpl_err(i, "`<` must start a tag; write `&lt;` for a literal one")
@@ -200,7 +209,7 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
             if is_space(c) { st.mode = Mode.BeforeAttr }
             else if c == '>' { end_tag(mut st, i)? }
             else if c == '/' { st.self_closing = true; st.mode = Mode.BeforeAttr }
-            else if is_ident(c) || c == '-' { st.tag.push(src[i..i + 1]) }
+            else if is_ident(c) || c == '-' { st.tag.push(src[i..next]) }
             else { fail tpl_err(i, "unexpected character in tag name") }
         }
         Mode.BeforeAttr => {
@@ -208,7 +217,7 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
             else if c == '/' { st.self_closing = true }
             else if !is_space(c) {
                 if st.closing { fail tpl_err(i, "an end tag takes no attributes") }
-                st.attr = src[i..i + 1].clone()
+                st.attr = src[i..next].clone()
                 st.mode = Mode.AttrName
             }
         }
@@ -217,13 +226,13 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
             else if is_space(c) { st.attr = std.text.ascii_lower_str(st.attr); st.mode = Mode.AfterAttrName }
             else if c == '>' { end_tag(mut st, i)? }
             else if c == '/' { st.self_closing = true; st.mode = Mode.BeforeAttr }
-            else { st.attr.push(src[i..i + 1]) }
+            else { st.attr.push(src[i..next]) }
         }
         Mode.AfterAttrName => {
             if c == '=' { st.mode = Mode.BeforeValue }
             else if c == '>' { end_tag(mut st, i)? }
             else if !is_space(c) {
-                st.attr = src[i..i + 1].clone()
+                st.attr = src[i..next].clone()
                 st.mode = Mode.AttrName
             }
         }
@@ -236,10 +245,10 @@ priv fn step(mut st: Scan, src: str, i: u64) -> u64 fails { artery.TplError } {
             else if !is_space(c) { st.mode = Mode.Unquoted }
         }
         Mode.ValueDq => {
-            if c == '"' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..i + 1]) }
+            if c == '"' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..next]) }
         }
         Mode.ValueSq => {
-            if c == '\'' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..i + 1]) }
+            if c == '\'' { st.mode = Mode.BeforeAttr } else { st.value.push(src[i..next]) }
         }
         Mode.Unquoted => {
             if is_space(c) { st.mode = Mode.BeforeAttr }

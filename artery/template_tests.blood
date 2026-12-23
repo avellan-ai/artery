@@ -74,3 +74,16 @@ test "template handles attributes, URLs, paths, numbers and nested templates" {
     let want: str = "<header><a href=\"about:invalid#blocked\">Notes</a></header><main><p class=\"by guest\">by <a href=\"https://ann.example/?a=1&amp;b=2\">Ann &amp; Bo</a>, 42 views (-3)</p><a href=\"/tags/a%20b?from=Ann%20%26%20Bo\" title=\"A&quot;B\">A&quot;B</a><a class=\"tag\" href=\"/tags/x%2Fy\">&lt;x&gt;</a><p>unpublished</p><p>trusted <b>markup</b></p></main>"
     assert artery.render(page).into_str() == want
 }
+
+@derive(artery.Template)
+@artery.html("""
+    <p title="Café · {who}">← Zoë’s {n} 🩸 →</p><style>p::after { content: "…" }</style>
+    """)
+pub struct Unicode {
+    who: str
+    n: u64
+}
+
+test "templates may hold any UTF-8, in text, attributes and raw text" {
+    assert artery.render(Unicode { who: "Ünïcode", n: 3 }).into_str() == "<p title=\"Café · Ünïcode\">← Zoë’s 3 🩸 →</p><style>p::after { content: \"…\" }</style>"
+}

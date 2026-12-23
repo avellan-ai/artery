@@ -1,0 +1,68 @@
+/// A shared layout, nested components, and the HTML builder.
+namespace pages
+
+@derive(artery.Template)
+@artery.html("""
+    <!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><title>{title}</title></head>
+    <body>{content}</body>
+    </html>
+    """)
+pub struct Layout {
+    title: str
+    content: artery.SafeHtml
+}
+
+@derive(artery.Template)
+@artery.html(r#"<a class="tag" href="/tags/{slug}">{label}</a>"#)
+pub struct TagLink {
+    slug: str
+    label: str
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <article>
+      <h1>{title}</h1>
+      <p>{#each tags as t}{t} {/each}</p>
+      {#if draft}<em>Draft</em>{:else}<a href="{source}">Source</a>{/if}
+    </article>
+    """)
+pub struct PostPage {
+    title: str
+    tags: Vec<TagLink>
+    draft: bool
+    source: str
+}
+
+/// Every page goes through the layout.
+pub fn pages.page(title: str, move content: artery.SafeHtml) -> artery.Response {
+    artery.Response.html(200, artery.render(Layout { title: title.clone(), content }))
+}
+
+/// The same kind of markup, built in code.
+pub fn pages.tag_list(tags: Vec<str>) -> artery.SafeHtml {
+    let h = artery.Html.new()
+    h.ul(class: "tags") { h =>
+        for t in tags {
+            h.li(.{}) { h => h.a(href: "/tags/${artery.url_encode(t)}") { h => h.text(t) } }
+        }
+    }
+    h.finish()
+}
+
+test "a post in the layout" {
+    let post = PostPage {
+        title: "Fish & <chips>",
+        tags: [TagLink { slug: "food", label: "Food" }],
+        draft: false,
+        source: "javascript:alert(1)",
+    }
+    let res = pages.page("Post", artery.render(post))
+    let body = res.text_body()
+    assert body.contains("<title>Post</title>") && body.contains("<h1>Fish &amp; &lt;chips&gt;</h1>")
+    assert body.contains("<a class=\"tag\" href=\"/tags/food\">Food</a>")
+    assert body.contains("href=\"about:invalid#blocked\"")
+    assert pages.tag_list(["a b"]).as_str() == "<ul class=\"tags\"><li><a href=\"/tags/a%20b\">a b</a></li></ul>"
+}

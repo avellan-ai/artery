@@ -1,0 +1,6 @@
+/// The Artery site: its pages, routes and tests. `artery test` runs the tests natively;
+/// `artery build` makes the Worker.
+Package {
+    name: "site"
+    deps: [Dep { name: "artery" }]
+}

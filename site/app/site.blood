@@ -1,0 +1,252 @@
+/// The Artery site, an Artery app: a layout every page goes through, the pages (home.blood,
+/// start.blood, guide.blood), and the routes.
+namespace site
+
+/// Every page: the header and navigation, the page's content, the footer.
+@derive(artery.Template)
+@artery.html("""
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{title}</title>
+    <meta name="description" content="{description}">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2C16 2 6 14 6 20a10 10 0 0 0 20 0C26 14 16 2 16 2z' fill='%23b3261e'/%3E%3C/svg%3E">
+    <style>
+    :root { --fg: #1d1b1a; --muted: #5f5a57; --bg: #fdfcfb; --line: #e6e0dc; --accent: #b3261e; --code-bg: #1f1a1a; --code-fg: #f3ece8; --tint: #faf1ef; }
+    @media (prefers-color-scheme: dark) {
+      :root { --fg: #ece7e4; --muted: #a8a09b; --bg: #161312; --line: #342d2a; --accent: #ef6b5e; --code-bg: #0f0c0c; --tint: #231a18; }
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--accent); }
+    .wrap { max-width: 46rem; margin: 0 auto; padding: 0 1.1rem; }
+    header.top { border-bottom: 1px solid var(--line); }
+    header.top .wrap { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.2rem; padding-top: .8rem; padding-bottom: .8rem; }
+    .brand { font-weight: 700; font-size: 1.15rem; color: var(--fg); text-decoration: none; letter-spacing: .01em; }
+    .brand span { color: var(--accent); }
+    nav { display: flex; gap: 1rem; margin-left: auto; }
+    nav a { color: var(--muted); text-decoration: none; }
+    nav a:hover, nav a.here { color: var(--fg); }
+    nav a.here { font-weight: 600; }
+    main { padding: 1.4rem 0 2.5rem; }
+    h1 { font-size: 2rem; line-height: 1.2; margin: .6rem 0 .4rem; }
+    h2 { font-size: 1.35rem; margin: 2.2rem 0 .5rem; padding-top: .4rem; }
+    h3 { font-size: 1.05rem; margin: 1.6rem 0 .3rem; }
+    p, ul, ol, table { margin: .6rem 0 .9rem; }
+    li { margin: .25rem 0; }
+    .lede { font-size: 1.2rem; color: var(--muted); margin-top: 0; }
+    .badge { display: inline-block; font-size: .78rem; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: .05rem .55rem; vertical-align: middle; }
+    .note { background: var(--tint); border-left: 3px solid var(--accent); padding: .7rem 1rem; border-radius: 0 6px 6px 0; }
+    .note p { margin: .2rem 0; }
+    code { font: .88em/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: var(--tint); padding: .08em .3em; border-radius: 4px; }
+    figure.code { margin: 1rem -1.1rem 1.3rem; }
+    figure.code figcaption { font-size: .85rem; color: var(--muted); padding: 0 1.1rem .25rem; }
+    pre { margin: 0; background: var(--code-bg); color: var(--code-fg); padding: .9rem 1.1rem; overflow-x: auto; font-size: .92rem; line-height: 1.5; }
+    pre code { background: none; padding: 0; font-size: .82rem; }
+    @media (min-width: 48rem) { figure.code { margin-left: 0; margin-right: 0; } pre { border-radius: 8px; } figure.code figcaption { padding-left: 0; } }
+    .k { color: #ff8f7e; } .s { color: #b5d98a; } .c { color: #958b86; font-style: italic; } .a { color: #f0c674; } .t { color: #8fc1e3; } .n { color: #d7a6f0; }
+    table { border-collapse: collapse; width: 100%; font-size: .95rem; display: block; overflow-x: auto; }
+    th, td { text-align: left; vertical-align: top; padding: .4rem .6rem; border-bottom: 1px solid var(--line); }
+    th { font-weight: 600; }
+    .features { padding-left: 1.1rem; }
+    .next { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; border-top: 1px solid var(--line); margin-top: 2.5rem; padding-top: 1rem; }
+    .toc { padding-left: 1.1rem; }
+    footer { border-top: 1px solid var(--line); color: var(--muted); font-size: .88rem; }
+    footer .wrap { padding-top: 1rem; padding-bottom: 2rem; }
+    </style>
+    </head>
+    <body>
+    <header class="top"><div class="wrap">
+    <a class="brand" href="/">Artery<span>.</span></a>
+    <nav><a class="{#if on_start}here{/if}" href="/start">Get started</a><a class="{#if on_guide}here{/if}" href="/guide">Guide</a></nav>
+    </div></header>
+    <div class="wrap"><main>{content}</main></div>
+    <footer><div class="wrap">Artery is pre-alpha, and so is Blood. This site is an Artery app, running on Cloudflare Workers.</div></footer>
+    </body>
+    </html>
+    """)
+pub struct site.Layout {
+    title: str
+    description: str
+    on_start: bool
+    on_guide: bool
+    content: artery.SafeHtml
+}
+
+/// A code sample, highlighted.
+@derive(artery.Template)
+@artery.html("""
+    <figure class="code">{#if titled}<figcaption>{title}</figcaption>{/if}<pre><code>{body}</code></pre></figure>
+    """)
+pub struct site.Code {
+    titled: bool
+    title: str
+    body: artery.SafeHtml
+}
+
+/// Which part of the site a page belongs to (for the navigation).
+pub enum site.Section {
+    Home
+    Start
+    Guide
+}
+
+/// A page in the layout, cached briefly by browsers and Cloudflare.
+pub fn site.page(section: site.Section, title: str, description: str, move content: artery.SafeHtml) -> artery.Response {
+    page_with(200, section, title, description, content)
+}
+
+priv fn page_with(status: u16, section: site.Section, title: str, description: str, move content: artery.SafeHtml) -> artery.Response {
+    let layout = site.Layout {
+        title: title.clone(),
+        description: description.clone(),
+        on_start: section is .Start,
+        on_guide: section is .Guide,
+        content,
+    }
+    let res = artery.Response.html(status, artery.render(layout))
+    res.headers.set("cache-control", "public, max-age=300")
+    res
+}
+
+/// A Blood sample from samples/, titled with the name of the file it comes from.
+pub fn site.blood(s: site.Snippet) -> site.Code {
+    let name: str = try { s.file[s.file.find("/")? + 1..].clone() } catch { _ => s.file.clone() }
+    site.Code { titled: true, title: name, body: site.highlight(s.src, BLOOD_WORDS) }
+}
+
+/// A Blood sample with no title.
+pub fn site.blood_bare(s: site.Snippet) -> site.Code {
+    site.Code { titled: false, title: "", body: site.highlight(s.src, BLOOD_WORDS) }
+}
+
+/// Shell commands (`#` comments).
+pub fn site.shell(src: str) -> site.Code {
+    site.Code { titled: false, title: "", body: site.highlight(src, "") }
+}
+
+/// A file that isn't Blood (TypeScript config, JSON).
+pub fn site.file(title: str, src: str) -> site.Code {
+    site.Code { titled: true, title: title.clone(), body: site.highlight(src, TS_WORDS) }
+}
+
+// --- Highlighting ---------------------------------------------------------------------
+
+priv const BLOOD_WORDS: str = " namespace pub priv fn struct enum service layer impl trait needs fails provide test assert let for in if else return match try catch fail move mut is true false Self "
+priv const TS_WORDS: str = " import export default from const let return true false "
+
+priv fn ident_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Escaped HTML for `src` with spans around keywords (`words`, space separated; empty means
+/// shell), strings, comments, attributes, types and numbers. Shell comments start with `#`;
+/// the others with `//`.
+pub fn site.highlight(src: str, words: str) -> artery.SafeHtml {
+    let h = artery.Html.new()
+    let shell: bool = words.len() == 0
+    let n: u64 = src.len()
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < n {
+        let c: u8 = src.byte(i)
+        let start: u64 = i
+        let cls: str = ""
+        if !shell && c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            cls = "c"
+        } else if shell && c == '#' && (i == 0 || src.byte(i - 1) == ' ' || src.byte(i - 1) == '\n') {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            cls = "c"
+        } else if c == '"' && i + 2 < n && src.byte(i + 1) == '"' && src.byte(i + 2) == '"' {
+            i += 3
+            while i < n && !(src.byte(i) == '"' && i + 2 < n && src.byte(i + 1) == '"' && src.byte(i + 2) == '"') { i += 1 }
+            i = if i + 3 <= n { i + 3 } else { n }
+            cls = "s"
+        } else if !shell && c == 'r' && i + 2 < n && src.byte(i + 1) == '#' && src.byte(i + 2) == '"' && (i == 0 || !ident_byte(src.byte(i - 1))) {
+            i += 3
+            while i < n && !(src.byte(i) == '"' && i + 1 < n && src.byte(i + 1) == '#') { i += 1 }
+            i = if i + 2 <= n { i + 2 } else { n }
+            cls = "s"
+        } else if c == '"' || c == '\'' {
+            i += 1
+            while i < n && src.byte(i) != c && src.byte(i) != '\n' {
+                if src.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+            if i < n && src.byte(i) == c { i += 1 }
+            cls = "s"
+        } else if !shell && c == '@' && i + 1 < n && std.text.is_ascii_alpha(src.byte(i + 1)) {
+            i += 1
+            while i < n && (ident_byte(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            cls = "a"
+        } else if std.text.is_ascii_alpha(c) || c == '_' {
+            while i < n && ident_byte(src.byte(i)) { i += 1 }
+            let w: str = src[start..i].clone()
+            if !shell && words.contains(" $w ") { cls = "k" } else if !shell && std.text.is_ascii_upper(c) { cls = "t" }
+        } else if std.text.is_ascii_digit(c) && (i == 0 || !ident_byte(src.byte(i - 1))) {
+            while i < n && ident_byte(src.byte(i)) { i += 1 }
+            cls = if shell { "" } else { "n" }
+        } else {
+            i += 1
+        }
+        if cls.len() > 0 {
+            if start > plain { h.text(src[plain..start].clone()) }
+            h.elem_text("span", artery.Attrs { class: cls }, src[start..i].clone())
+            plain = i
+        }
+    }
+    if n > plain { h.text(src[plain..n].clone()) }
+    h.finish()
+}
+
+// --- Routes ---------------------------------------------------------------------------
+
+@derive(artery.Routes)
+pub service site.App {
+    @artery.get("/")
+    fn home() -> artery.Response
+
+    @artery.get("/start")
+    fn start() -> artery.Response
+
+    @artery.get("/guide")
+    fn guide() -> artery.Response
+
+    /// One topic of the guide: /guide/templates, /guide/routes, ..
+    @artery.get("/guide/{topic}")
+    fn topic(topic: str) -> artery.Response
+
+    /// Anything else is a page of its own that says so.
+    @artery.get("/{*path}")
+    fn missing(path: str) -> artery.Response
+}
+
+pub layer site.App.Live: site.App {
+    fn home() -> artery.Response { site.home_page() }
+
+    fn start() -> artery.Response { site.start_page() }
+
+    fn guide() -> artery.Response { site.guide_index() }
+
+    fn topic(topic: str) -> artery.Response {
+        site.guide_topic(topic) ?? site.not_found("guide/$topic")
+    }
+
+    fn missing(path: str) -> artery.Response { site.not_found(path) }
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Not found</h1>
+    <p>There's no page at <code>/{path}</code>.</p>
+    <p>Try the <a href="/">home page</a>, <a href="/start">Get started</a> or the <a href="/guide">Guide</a>.</p>
+    """)
+pub struct site.NotFoundPage {
+    path: str
+}
+
+pub fn site.not_found(path: str) -> artery.Response {
+    page_with(404, .Home, "Not found · Artery", "", artery.render(site.NotFoundPage { path: path.clone() }))
+}

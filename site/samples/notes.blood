@@ -1,0 +1,39 @@
+/// A KV namespace as a service.
+namespace notes
+
+/// The KV namespace bound as NOTES. List the operations you use;
+/// `notes.Store.Live` (the Worker's) and `notes.Store.Memory` (for tests) are derived.
+@derive(artery.Kv) @artery.binding("NOTES")
+pub service notes.Store {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
+@derive(artery.Routes)
+pub service notes.App {
+    @artery.get("/visits")
+    fn visits() -> str fails { artery.BindingError }
+
+    @artery.post("/notes/{key}")
+    fn save(key: str, @artery.from(form) text: str) -> artery.Response fails { artery.BindingError }
+}
+
+pub layer notes.App.Live: notes.App needs { notes.Store } {
+    fn visits() -> str fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(notes.Store.get("visits")? ?? "0") ?? 0) + 1
+        notes.Store.put("visits", "$n")?
+        "visit $n\n"
+    }
+
+    fn save(key: str, text: str) -> artery.Response fails { artery.BindingError } {
+        notes.Store.put("note:$key", text)?
+        artery.Response.redirect("/notes/${artery.url_encode(key)}")
+    }
+}
+
+test "visits count up" {
+    provide { artery.Testing, notes.Store.Memory, notes.App.Live } {
+        assert notes.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 1\n"
+        assert notes.App.handle(artery.Request.of("GET", "/visits")).text_body() == "visit 2\n"
+    }
+}

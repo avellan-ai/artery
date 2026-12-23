@@ -84,6 +84,42 @@ const KINDS = { Kv: { type: "kv", what: "KV namespace", a: "a KV namespace", cf:
 	R2: { type: "r2", what: "R2 bucket", a: "an R2 bucket", cf: 'bindings.r2({ name: "<bucket>" })', wrangler: "r2_buckets" },
 	D1: { type: "d1", what: "D1 database", a: "a D1 database", cf: 'bindings.d1({ name: "<db>", id: "<database id>" })', wrangler: "d1_databases" } };
 
+// Blood source with comments, raw strings (r"..", r#".."#) and block strings ("""..""") blanked,
+// so code quoted in a string or a doc comment isn't taken for the real thing. Plain strings stay
+// (attributes like @artery.binding("NAME") are made of them); a char literal like '"' is skipped
+// whole so its quote doesn't start a string.
+function codeOnly(src) {
+	let out = "";
+	for (let i = 0; i < src.length; ) {
+		const c = src[i];
+		if (c === "/" && src[i + 1] === "/") {
+			while (i < src.length && src[i] !== "\n") i++;
+		} else if (c === "r" && !/[\w]/.test(src[i - 1] ?? "") && /^r#*"/.test(src.slice(i, i + 260))) {
+			const hashes = /^r(#*)"/.exec(src.slice(i))[1];
+			const end = src.indexOf(`"${hashes}`, i + 2 + hashes.length);
+			i = end < 0 ? src.length : end + 1 + hashes.length;
+			out += '""';
+		} else if (src.startsWith('"""', i)) {
+			const end = src.indexOf('"""', i + 3);
+			i = end < 0 ? src.length : end + 3;
+			out += '""';
+		} else if (c === '"') {
+			let j = i + 1;
+			while (j < src.length && src[j] !== '"' && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
+			out += src.slice(i, j + 1);
+			i = j + 1;
+		} else if (c === "'" && /^'(\\.|[^\\'])'/.test(src.slice(i, i + 4))) {
+			const m = /^'(\\.|[^\\'])'/.exec(src.slice(i, i + 4))[0];
+			out += m;
+			i += m.length;
+		} else {
+			out += c;
+			i++;
+		}
+	}
+	return out;
+}
+
 // Every `@derive(artery.Kv|R2|D1|DurableObject) @artery.binding("NAME") pub service X` in app/ (tests aside), as
 // { service: "pkg.X", kind: "Kv", binding: "NAME", file }. A plain scan of the source, which
 // the compiler double-checks: a wrong guess here is a build error, not a silent gap.
@@ -92,7 +128,7 @@ function bindingServices(root) {
 	const out = [];
 	for (const rel of fs.readdirSync(appDir, { recursive: true }).sort()) {
 		if (!rel.endsWith(".blood") || rel.endsWith("_tests.blood") || path.basename(rel) === "package.blood") continue;
-		const text = fs.readFileSync(path.join(appDir, rel), "utf8").replace(/\/\/[^\n]*/g, "");
+		const text = codeOnly(fs.readFileSync(path.join(appDir, rel), "utf8"));
 		const ns = /^\s*namespace\s+([\w.]+)/m.exec(text)?.[1] ?? "";
 		const item = /((?:@[\w.]+(?:\([^)]*\))?\s*)+)(?:pub\s+|priv\s+)?service\s+([A-Za-z_][\w.]*)/g;
 		for (let m; (m = item.exec(text)); ) {

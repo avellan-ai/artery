@@ -1,0 +1,309 @@
+/// The guide: one page per topic, in order, with links to the next and previous.
+namespace site
+
+pub struct site.Topic {
+    pub slug: str
+    pub title: str
+    pub blurb: str
+}
+
+pub fn site.topics() -> Vec<site.Topic> {
+    [
+        site.Topic { slug: "templates", title: "Templates", blurb: "HTML checked when you compile, escaped for where each value goes." },
+        site.Topic { slug: "routes", title: "Routes", blurb: "A service's operations as routes, with typed parameters from anywhere in the request." },
+        site.Topic { slug: "bindings", title: "Bindings", blurb: "KV, R2, D1, variables and outgoing fetch, as services." },
+        site.Topic { slug: "objects", title: "Durable Objects", blurb: "Objects with SQLite storage, alarms and WebSockets." },
+        site.Topic { slug: "testing", title: "Testing", blurb: "The whole app, natively, with every binding in memory." },
+    ]
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Guide</h1>
+    <p class="lede">How an Artery app is put together.</p>
+    <ol class="toc">{#each topics as t}<li><a href="/guide/{t.slug}">{t.title}</a>: {t.blurb}</li>{/each}</ol>
+    <p>New to Artery? <a href="/start">Get started</a> first: it makes an app you can follow along in.</p>
+    """)
+pub struct site.GuideIndex {
+    topics: Vec<site.Topic>
+}
+
+pub fn site.guide_index() -> artery.Response {
+    site.page(.Guide, "Guide · Artery", "The Artery guide: templates, routes, bindings, Durable Objects and testing.", artery.render(site.GuideIndex { topics: site.topics() }))
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <p><a href="/guide">Guide</a></p>
+    {content}
+    <div class="next">{#if has_prev}<a href="/guide/{prev.slug}">← {prev.title}</a>{:else}<span></span>{/if}{#if has_next}<a href="/guide/{next.slug}">{next.title} →</a>{/if}</div>
+    """)
+pub struct site.GuideFrame {
+    content: artery.SafeHtml
+    has_prev: bool
+    prev: site.Topic
+    has_next: bool
+    next: site.Topic
+}
+
+/// The topic's page, or `.None` when there's no such topic.
+pub fn site.guide_topic(slug: str) -> Option<artery.Response> {
+    let content: artery.SafeHtml = if slug == "templates" {
+        artery.render(site.TemplatesTopic {
+            layout: site.blood(s_pages_layout()),
+            parts: site.blood_bare(s_pages_parts()),
+            page: site.blood_bare(s_pages_page()),
+            builder: site.blood_bare(s_pages_builder()),
+        })
+    } else if slug == "routes" {
+        artery.render(site.RoutesTopic {
+            basic: site.blood(s_hello_routes()),
+            params: site.blood(s_params_routes()),
+            fail: site.blood_bare(s_params_fail()),
+        })
+    } else if slug == "bindings" {
+        artery.render(site.BindingsTopic {
+            kv: site.blood(s_notes_service()),
+            store: site.blood(s_store_services()),
+            layer: site.blood_bare(s_store_layer()),
+        })
+    } else if slug == "objects" {
+        artery.render(site.ObjectsTopic {
+            object: site.blood(s_room_object()),
+            routes: site.blood_bare(s_room_routes()),
+            config: site.file("cloudflare.config.ts", OBJECT_CONFIG),
+        })
+    } else if slug == "testing" {
+        artery.render(site.TestingTopic {
+            store: site.blood(s_store_test()),
+            form: site.blood(s_tests_form()),
+        })
+    } else {
+        return .None
+    }
+    let all = site.topics()
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i].slug == slug { at = i } }
+    let none = site.Topic { slug: "", title: "", blurb: "" }
+    let frame = site.GuideFrame {
+        content,
+        has_prev: at > 0,
+        prev: if at > 0 { all[at - 1].clone() } else { none.clone() },
+        has_next: at + 1 < all.len(),
+        next: if at + 1 < all.len() { all[at + 1].clone() } else { none.clone() },
+    }
+    let title: str = all[at].title.clone()
+    .Some(site.page(.Guide, "$title · Artery guide", all[at].blurb, artery.render(frame)))
+}
+
+// --- Templates ------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Templates</h1>
+    <p>A template is a struct with <code>@derive(artery.Template)</code> and its markup in <code>@artery.html(&quot;&quot;&quot;..&quot;&quot;&quot;)</code>. The struct's fields are what the markup can show, and the compiler checks every use: a field that doesn't exist, a value of a type that can't be shown, or a value somewhere escaping can't make safe is a compile error, not a broken page.</p>
+    <p>Most apps start with a layout that every page goes through:</p>
+    {layout}
+    <h2>The language</h2>
+    <table>
+      <tr><th>Syntax</th><th>Meaning</th></tr>
+      <tr><td><code>{{path}}</code></td><td>A value: a field, an <code>#each</code> name, or <code>a.b.c</code> through struct fields.</td></tr>
+      <tr><td><code>{{#each path as name}} .. {{/each}}</code></td><td>Repeat over a <code>Vec</code>, slice or array.</td></tr>
+      <tr><td><code>{{#if path}} .. {{:else}} .. {{/if}}</code></td><td><code>path</code> must be a <code>bool</code>; <code>{{#if !path}}</code> negates it.</td></tr>
+      <tr><td><code>{{{{</code> and <code>}}}}</code></td><td>Literal braces.</td></tr>
+    </table>
+    <p>Templates nest: a field whose type is another template renders it in place.</p>
+    {parts}
+    <p>A template written on one line uses a raw string, <code>r#".."#</code>, since <code>&quot;&quot;&quot;</code> needs a newline after it. Multi-line templates keep their newlines and indentation.</p>
+
+    <h2>What a value may be</h2>
+    <table>
+      <tr><th>Type</th><th>In text</th><th>In an attribute</th></tr>
+      <tr><td><code>str</code></td><td>Escaped</td><td>Escaped</td></tr>
+      <tr><td><code>u64</code>, <code>i64</code></td><td>Decimal</td><td>Decimal</td></tr>
+      <tr><td><code>artery.SafeHtml</code></td><td>As is</td><td>Refused</td></tr>
+      <tr><td>Another template</td><td>Rendered</td><td>Refused</td></tr>
+      <tr><td><code>bool</code></td><td>Refused: use <code>{{#if}}</code></td><td>Refused</td></tr>
+      <tr><td>Anything else</td><td>Refused, naming the type</td><td>Refused</td></tr>
+    </table>
+
+    <h2>Where a value goes</h2>
+    <p>The compiler reads the markup as HTML, so each hole knows where it sits:</p>
+    <ul>
+      <li><strong>Text and quoted attribute values</strong> are HTML-escaped.</li>
+      <li><strong>A whole URL attribute</strong> (<code>href="{{url}}"</code>, and <code>src</code>, <code>action</code>, <code>formaction</code>, <code>poster</code>, <code>cite</code>, <code>data</code>) is checked when the page renders: http, https, mailto and relative URLs pass, anything else (a <code>javascript:</code> URL) becomes <code>about:invalid#blocked</code>.</li>
+      <li><strong>Part of a URL after a fixed start</strong> (<code>href="/tags/{{slug}}"</code>) is percent-encoded.</li>
+      <li><strong>Refused:</strong> holes in tag or attribute names, unquoted values, <code>on*</code> event attributes, <code>style</code>, <code>srcdoc</code> and <code>srcset</code>, and a URL with a start the template doesn't fix (<code>href="java{{x}}"</code>).</li>
+      <li>Inside <code>&lt;script&gt;</code>, <code>&lt;style&gt;</code> and comments, braces are plain text.</li>
+    </ul>
+    <p>Elements must be closed in order (void elements like <code>&lt;br&gt;</code> aside), and a block must start and end inside the same element, so <code>{{#if x}}&lt;div&gt;{{/if}}&lt;/div&gt;</code> is refused. Blocks may sit inside an attribute value: <code>class="{{#if here}}here{{/if}}"</code>.</p>
+
+    <h2>Rendering</h2>
+    <p><code>artery.render(value)</code> gives an <code>artery.SafeHtml</code>, and <code>artery.Response.html(status, html)</code> sends it. A route may also return a template directly, as a 200 page.</p>
+    {page}
+    <p>For markup built in code, <code>artery.Html</code> escapes the same way, with a call per element and closures for children:</p>
+    {builder}
+    <p>The only other way to make an <code>artery.SafeHtml</code> is <code>artery.SafeHtml.trusted(text)</code>, for markup you know is safe.</p>
+    """)
+pub struct site.TemplatesTopic {
+    layout: site.Code
+    parts: site.Code
+    page: site.Code
+    builder: site.Code
+}
+
+// --- Routes ---------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Routes</h1>
+    <p>An app's routes are the operations of a service with <code>@derive(artery.Routes)</code>. Each has an attribute for its method and path, and a layer implements them. The derive writes <code>App.handle(req)</code>, which sends a request to the right one.</p>
+    {basic}
+    <p>The app's <code>package.json</code> names the package, the service and the layer the Worker uses: <code>"artery": {{ "package": "hello", "app": "hello.App", "layer": "hello.App.Live" }}</code>.</p>
+
+    <h2>Methods and paths</h2>
+    <ul>
+      <li><code>@artery.get</code>, <code>@artery.post</code>, <code>@artery.put</code>, <code>@artery.patch</code> and <code>@artery.delete</code>, each with the path. A HEAD request runs the GET route and drops the body.</li>
+      <li>A path has literal segments, <code>{{name}}</code> for one segment (percent-decoded), and may end with <code>{{*name}}</code> for the rest of the path.</li>
+      <li>Path parameters are <code>str</code>, <code>u64</code> or <code>i64</code>, named like the segment. A segment that doesn't parse as its type doesn't match, so the request goes on to the next route.</li>
+      <li>Routes are tried in the order they're declared. No match is a 404; a path that matches only under other methods is a 405 with an <code>Allow</code> header.</li>
+    </ul>
+
+    <h2>Parameters from the rest of the request</h2>
+    <p><code>@artery.from(..)</code> says where a parameter comes from: <code>query</code>, <code>form</code>, <code>header</code>, <code>cookie</code> or <code>json</code>.</p>
+    {params}
+    <ul>
+      <li>Types are <code>str</code>, <code>u64</code>, <code>i64</code> and <code>bool</code>, with <code>Option&lt;T&gt;</code> when it may be absent and <code>Vec&lt;T&gt;</code> for every value of a repeated query key or form field.</li>
+      <li>A <code>bool</code> reads <code>true</code>/<code>false</code>, <code>1</code>/<code>0</code>, <code>on</code>/<code>off</code>, <code>yes</code>/<code>no</code>, and an empty value (<code>?draft</code>, a ticked checkbox) as true. A missing plain <code>bool</code> is false.</li>
+      <li>A header's name is the parameter's, with <code>_</code> as <code>-</code> (<code>accept_language</code> reads <code>accept-language</code>). Give another name first: <code>@artery.from("x-tenant", header)</code>.</li>
+      <li>Form fields come from <code>application/x-www-form-urlencoded</code> or <code>multipart/form-data</code> bodies; <code>json</code> decodes the body into a type that derives <code>std.Json</code>.</li>
+      <li>Bad input is a 400 that says what was wrong (<code>Bad Request: missing query parameter "q"</code>), and a body of the wrong content type is a 415.</li>
+      <li>A parameter of type <code>artery.Request</code> gets the whole request. Reading its headers (<code>req.header("content-type")</code>, <code>req.cookie("sid")</code>) needs <code>artery.RequestData</code> in the layer's <code>needs</code>.</li>
+    </ul>
+
+    <h2>Results and failures</h2>
+    <p>A route returns an <code>artery.Response</code> (<code>.html</code>, <code>.text</code>, <code>.json</code>, <code>.redirect</code>, <code>.not_found</code>, or your own status and headers), a template or <code>artery.SafeHtml</code> as a 200 page, or a <code>str</code> as 200 text.</p>
+    <p>It may declare one failure type that implements <code>artery.Fail</code>, which turns it into a response:</p>
+    {fail}
+    <p>Every binding fails with <code>artery.BindingError</code>, which is a 500; its reason goes to the Worker's log, not to the client.</p>
+    """)
+pub struct site.RoutesTopic {
+    basic: site.Code
+    params: site.Code
+    fail: site.Code
+}
+
+// --- Bindings -------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Bindings</h1>
+    <p>Each KV namespace, R2 bucket and D1 database your Worker is bound to is a Blood service of its own, declared once with the binding's name and the operations your app uses:</p>
+    {kv}
+    <p>The derive writes two layers: <code>notes.Store.Live</code>, which calls <code>env.NOTES</code> on the Worker, and <code>notes.Store.Memory</code>, for tests. Code that <code>needs {{ notes.Store }}</code> reaches that namespace and no other, and a service that declares only <code>get</code> can only read.</p>
+    <p>The tool finds these services in <code>app/</code>, gives the Worker their <code>.Live</code> layers, and checks each name against the bindings in <code>cloudflare.config.ts</code>.</p>
+
+    <h2>The operations</h2>
+    <table>
+      <tr><th>Kind</th><th>Operations a service may declare</th></tr>
+      <tr><td><code>@derive(artery.Kv)</code></td><td><code>get</code>, <code>put</code>, <code>put_with</code> (an expiry), <code>delete</code>, <code>list</code> (by prefix, with a cursor)</td></tr>
+      <tr><td><code>@derive(artery.R2)</code></td><td><code>get</code>, <code>put</code>, <code>head</code>, <code>delete</code>, <code>list</code>, <code>serve</code></td></tr>
+      <tr><td><code>@derive(artery.D1)</code></td><td><code>query</code> (rows back), <code>run</code> (changes and the last row id)</td></tr>
+    </table>
+    {store}
+    <p>Use them like any other service:</p>
+    {layer}
+    <p>R2's <code>serve</code> streams the object to the client without it passing through your code, answering conditional and range requests (ETag, 304, 206). D1 parameters are <code>artery.Value</code>s (<code>Null</code>, <code>Int</code>, <code>Real</code>, <code>Text</code>, <code>Blob</code>); a row has <code>.text(col)</code>, <code>.int(col)</code>, <code>.get(col)</code> and <code>.is_null(col)</code>.</p>
+
+    <h2>Variables and fetch</h2>
+    <ul>
+      <li><code>artery.Vars.get("GREETING")</code> reads a text variable or secret: an <code>Option&lt;str&gt;</code>.</li>
+      <li><code>artery.Fetch.send(request)</code> makes an outgoing request, with the same <code>artery.Request</code> and <code>artery.Response</code> types routes use; <code>artery.fetch_url(url)</code> is a GET.</li>
+    </ul>
+    <p>Both are services a layer lists in its <code>needs</code>, like the bindings, and both have test versions.</p>
+    """)
+pub struct site.BindingsTopic {
+    kv: site.Code
+    store: site.Code
+    layer: site.Code
+}
+
+// --- Durable Objects ------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Durable Objects</h1>
+    <p>A Durable Object class is a service with <code>@derive(artery.DurableObject)</code>. Every operation takes the object it runs on first, as an <code>artery.Durable</code>, and its layer is what runs inside the object:</p>
+    {object}
+    <p>Routes call an object through a typed stub. <code>chat.Room.named(name)</code> picks the object for a name (<code>chat.Room.id(hex)</code> for an id), and the call goes to wherever that object lives:</p>
+    {routes}
+
+    <h2>Inside an object</h2>
+    <p>An object keeps its state in its own SQLite-backed storage, through two services (each operation is also a method on the <code>artery.Durable</code>):</p>
+    <table>
+      <tr><th>Service</th><th>Operations</th></tr>
+      <tr><td><code>artery.Storage</code></td><td><code>get</code>, <code>put</code>, <code>delete</code>, <code>list</code> (key-value); <code>sql</code> (rows) and <code>exec</code>; <code>set_alarm</code>, <code>set_alarm_in</code>, <code>alarm_at</code>, <code>cancel_alarm</code></td></tr>
+      <tr><td><code>artery.Sockets</code></td><td><code>send</code>, <code>sockets</code>, <code>close</code>, and <code>room.broadcast(text)</code> to every socket</td></tr>
+    </table>
+    <p>Some operation names are reserved for what Cloudflare sends the object: <code>alarm(room)</code> when an alarm fires, and <code>on_connect(room, socket)</code>, <code>on_message(room, socket, text)</code> and <code>on_close(room, socket, code, reason)</code> for WebSockets. A route answers <code>artery.websocket(Room.named(name))</code> to hand the connection to the object, which uses Cloudflare's hibernation API.</p>
+
+    <h2>Rules</h2>
+    <ul>
+      <li>Every operation fails with exactly <code>artery.BindingError</code>.</li>
+      <li>Arguments and results cross between the Worker and the object as JSON, so their types derive <code>std.Json</code> (plain <code>str</code>, numbers and <code>bool</code> already do).</li>
+      <li>Objects keep nothing in memory between calls: everything an object knows is in its storage.</li>
+    </ul>
+
+    <h2>Configuration</h2>
+    <p>The Worker exports a class per object service, named after the service (<code>chat.Room</code> is <code>Room</code>). Declare it with SQLite storage, which is also its migration: the first deploy creates it.</p>
+    {config}
+    <p><code>artery build</code> refuses a class that isn't declared, or isn't SQLite-backed.</p>
+    """)
+pub struct site.ObjectsTopic {
+    object: site.Code
+    routes: site.Code
+    config: site.Code
+}
+
+priv const OBJECT_CONFIG: str = r#"import { defineConfig, exports } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "chat",
+    compatibilityDate: "2026-12-23",
+    entrypoint: "./build/worker.js",
+    exports: {
+      Room: exports.durableObject({ storage: "sqlite" }),
+    },
+  },
+});"#
+
+// --- Testing --------------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <h1>Testing</h1>
+    <p>An app's tests run natively with <code>artery test</code>. They send requests through the real router to your real layer, with test versions of everything the Worker would provide:</p>
+    {store}
+    <p><code>artery.Testing</code> provides the test versions of the framework's own services (variables, fetch, request headers, object storage and sockets), and each binding service brings its own <code>.Memory</code> layer. A <code>provide</code> may list more than the code uses.</p>
+
+    <h2>Requests</h2>
+    <p><code>artery.Request.of("GET", "/path?q=1")</code> makes a request. For anything more, build one and set its headers:</p>
+    {form}
+
+    <h2>What the test versions do</h2>
+    <table>
+      <tr><th>Service</th><th>In tests</th></tr>
+      <tr><td>KV and R2 services</td><td>Keep values in memory, fresh for each <code>provide</code>.</td></tr>
+      <tr><td>D1 services</td><td>Not a SQL engine: each statement answers the rows a test set with <code>artery.D1Control.answer(sql, rows)</code>, and <code>artery.D1Control.log()</code> lists what ran.</td></tr>
+      <tr><td><code>artery.Vars</code></td><td>Set with <code>artery.VarsControl.set(name, value)</code>.</td></tr>
+      <tr><td><code>artery.Fetch</code></td><td>Answers what <code>artery.FetchControl.reply(url, response)</code> set; <code>.sent()</code> lists the requests.</td></tr>
+      <tr><td><code>artery.Storage</code></td><td>Key-value storage per object in memory; SQL answered like D1 (<code>artery.StorageControl.answer_sql</code>, <code>.sql_log</code>, <code>.alarm_of</code>).</td></tr>
+      <tr><td><code>artery.Sockets</code></td><td><code>artery.SocketsControl.open(object)</code> connects a socket; <code>.sent(socket)</code> and <code>.is_open</code> check it.</td></tr>
+    </table>
+    <p>Real SQL, and everything else exactly as Cloudflare does it, runs under <code>artery dev</code>.</p>
+    """)
+pub struct site.TestingTopic {
+    store: site.Code
+    form: site.Code
+}

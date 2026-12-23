@@ -1,0 +1,38 @@
+/// Templates and routes.
+namespace hello
+
+@derive(artery.Template)
+@artery.html("""
+    <main>
+      <h1>Hello, {name}!</h1>
+      {#if admin}<p>Welcome back.</p>{/if}
+      <ul>{#each tags as t}<li><a href="/tags/{t}">{t}</a></li>{/each}</ul>
+    </main>
+    """)
+pub struct HelloPage {
+    name: str
+    admin: bool
+    tags: Vec<str>
+}
+
+@derive(artery.Routes)
+pub service hello.App {
+    @artery.get("/hello/{name}")
+    fn hello(name: str) -> HelloPage
+
+    @artery.get("/notes/{id}")
+    fn note(id: u64) -> str
+
+    @artery.get("/search")
+    fn search(@artery.from(query) q: str, @artery.from(query) page: Option<u64>) -> str
+}
+
+pub layer hello.App.Live: hello.App {
+    fn hello(name: str) -> HelloPage {
+        HelloPage { name: name.clone(), admin: name == "ada", tags: ["blood", "workers"] }
+    }
+
+    fn note(id: u64) -> str { "note number $id\n" }
+
+    fn search(q: str, page: Option<u64>) -> str { "$q, page ${page ?? 1}\n" }
+}

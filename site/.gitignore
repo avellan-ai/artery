@@ -1,0 +1,7 @@
+node_modules/
+build/
+.artery/
+.blood/
+.cloudflare/
+.wrangler/
+package-lock.json

@@ -1,0 +1,6 @@
+/// The code samples the site shows, as real Artery code: `artery test` compiles and runs them,
+/// and the site's tests check that each snippet on a page is in one of these files, verbatim.
+Package {
+    name: "site_samples"
+    deps: [Dep { name: "artery" }]
+}

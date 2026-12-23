@@ -1,0 +1,7 @@
+/// expect: `Room.alarm` runs when the object's alarm fires
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn alarm(room: artery.Durable, late: u64) fails { artery.BindingError };
+}

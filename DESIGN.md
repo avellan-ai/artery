@@ -19,11 +19,12 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | Query, form (urlencoded + multipart), header, cookie and JSON parameters by `@artery.from(..)`, 400s | ✅ | `artery/inputs.blood` |
 | Bindings as services: `artery.Kv`, `artery.D1`, `artery.R2`, `artery.Fetch`, `artery.Vars` | ✅ | `artery/bindings.blood`, `artery/d1.blood`, `artery/r2.blood`, `artery/fetch.blood` |
 | Test layers for every binding, bundled as `artery.Testing` | ✅ | same files |
+| Durable Objects: `@derive(artery.DurableObject)` services, typed stubs, storage (KV, SQL), alarms, hibernatable WebSockets, test layers | ✅ | `artery/objects.blood`, `examples/chat` |
 | Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `artery_host/host.blood`, `js/shim.mjs` |
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
-| 47 native tests, 34 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
+| 51 native tests, 42 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
 ## An app
 
@@ -345,6 +346,120 @@ as a tag byte and payload, rows as columns then values; a fetch response as stat
 lines, body; an R2 object as content type then body. A call that produces bytes returns their
 length (-1 none, -2 error with the message pending) and `artery_take` copies them in.
 
+## Durable Objects
+
+A Durable Object class is a service, derived like a binding. Every operation takes the object it
+runs on first, as an `artery.Durable` (binding, name or id):
+
+```blood
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service chat.Room {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError };
+    fn visit(room: artery.Durable, last: u64) -> chat.Summary fails { artery.BindingError };
+    fn remind(room: artery.Durable, text: str, seconds: u64) fails { artery.BindingError };
+    fn alarm(room: artery.Durable) fails { artery.BindingError };
+    fn on_message(room: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+}
+
+pub layer chat.Room.Live: chat.Room needs { artery.Storage, artery.Sockets } {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError } {
+        let r = room.exec("INSERT INTO messages (who, text) VALUES (?, ?)", [
+            artery.Value.Text { value: who.clone() }, artery.Value.Text { value: text.clone() },
+        ])?
+        room.broadcast("$who: $text")?
+        r.last_row_id.to_u64()
+    }
+    // ..
+}
+
+// A route, in a layer that needs { chat.Room }:
+let n = chat.Room.post(chat.Room.named(name), "ada", "hi")?
+```
+
+What the derive makes, beside checking each operation (first parameter `artery.Durable`, no `mut`
+parameters, `fails { artery.BindingError }` exactly, the shapes of the reserved operations below,
+no `named`/`id`/`dispatch`):
+
+- `chat.Room.named(name)` and `chat.Room.id(hex)`: the `artery.Durable` for an object.
+- `chat.Room.Stub`, a layer for `chat.Room` that sends each call to the object: arguments as
+  `std.Json` texts, one per line, the result as JSON back. So every argument and result type must
+  derive `std.Json` (unit results are none).
+- `chat.Room.dispatch(obj, op, args)`, which the object's entry calls: decodes, calls the
+  service (the app's own layer, provided there), encodes.
+
+The CLI does the rest. For each class it finds (`@derive(artery.DurableObject)` in `app/`) the
+generated entry provides `chat.Room.Stub` to the routes, and the `artery_object` export provides
+`chat.Room.Live` (or the layer named in package.json's `"artery": { "objects": { "chat.Room":
+"chat.Room.Live" } }`) with the host layers and the other classes' stubs. `build/worker.js`
+exports the class: `export class Room extends handle.objectClass(DurableObject, "ROOMS") {}`
+(the class is the service's last name). `cloudflare.config.ts` declares it, which is also its
+migration (cf deploy creates the namespace the first time):
+
+```ts
+exports: { Room: exports.durableObject({ storage: "sqlite" }) },
+// optional; without it the shim uses ctx.exports.Room:
+env: { ROOMS: bindings.durableObject({ worker: "artery-chat", exportName: "Room" }) },
+```
+
+`artery build` refuses a class that isn't declared, isn't SQLite-backed, or whose `env` binding
+points at another export.
+
+Inside the object:
+
+| Service | Operations (all take the object first) | Test layer |
+|---|---|---|
+| `artery.Storage` | `get(key) -> Option<str>`, `put`, `delete -> bool`, `list(artery.StorageList { prefix, start, limit }) -> Vec<artery.Stored>`, `sql(query, params) -> Vec<artery.Row>`, `exec(..) -> artery.D1Run`, `set_alarm(at_ms)`, `set_alarm_in(delay_ms)`, `alarm_at() -> Option<u64>`, `cancel_alarm()` | `artery.Storage.Memory` + `artery.StorageControl.answer_sql / sql_log / alarm_of` |
+| `artery.Sockets` | `send(socket, text)`, `sockets() -> Vec<artery.Socket>`, `close(socket, code, reason)`; `room.broadcast(text)` | `artery.Sockets.Memory` + `artery.SocketsControl.open(obj) / sent(socket) / is_open` |
+
+Each is also a method on `artery.Durable` (`room.get("k")?`, `room.sql(..)?`, `room.send(s, "hi")?`).
+Both test layers are in `artery.Testing`. The memory storage keeps key-value pairs per object and
+fakes SQL like `artery.D1.Fake` (canned answers, a log); the clock is 0, so `set_alarm_in(30000)`
+reads back as 30000.
+
+Reserved operations, run by the runtime rather than through the stub (the stub refuses them):
+`alarm(obj)` when an alarm fires (a failure throws, so Cloudflare retries it), and for WebSockets
+`on_connect(obj, socket)`, `on_message(obj, socket, text: str)`,
+`on_close(obj, socket, code: u64, reason: str)`. A class declares only the ones it wants.
+
+WebSockets: a Worker route answers `artery.websocket(chat.Room.named(name))`, a marker response;
+the shim checks the request is an upgrade (else 426) and hands it to the object's `fetch()`,
+which accepts the socket with Cloudflare's hibernation API (`ctx.acceptWebSocket(server, [id])`,
+the object's name in the socket's attachment) and answers 101. Messages and closes come back as
+`webSocketMessage` / `webSocketClose` and run the operations. Binary messages are decoded as
+UTF-8 text.
+
+How it maps onto the runtime:
+
+- **Instances:** a call runs on a pooled wasm instance like a request, and the instance is back in
+  the pool when the call ends. Nothing in Blood memory outlives a call: an object's state is its
+  storage. That keeps an idle object cheap (no instance pinned per object) and fits hibernation,
+  which evicts objects anyway. The alternative, a wasm instance per live object with Blood state
+  between calls, would need per-object memory caps and an actor loop; not done.
+- **Storage is synchronous.** Objects are SQLite-backed, so `ctx.storage.kv` and
+  `ctx.storage.sql` answer without a promise and the imports need no JSPI. Calls still run under
+  JSPI (`promising`), since alarms, other objects, fetch and the Worker's bindings wait.
+- **Gates:** Cloudflare's input gate holds other events while storage runs, and synchronous KV/SQL
+  are inside it, so a call's reads and writes are atomic unless it waits on something outside
+  (another object, fetch): then other calls can interleave, as in JavaScript.
+- **Who can touch storage:** the shim knows which object a call runs in and refuses storage and
+  socket calls for any other `artery.Durable`, and every one from a Worker route ("a Durable
+  Object's storage and sockets are only reachable inside it").
+- **Names:** an object made by name gets it with every call; for alarms and socket events it
+  comes from `ctx.id.name`, the socket's attachment, or a one-row `artery_meta` table the first
+  call writes.
+
+Checked on Cloudflare (2026-12-23, a throwaway deploy of `examples/chat`, deleted after):
+cf created the namespace from the `exports` entry; RPC, KV, SQL, a 3-second alarm, per-room
+isolation, 400s, and WebSockets (broadcast, close, 426, a socket idle for 40 s and then used)
+all worked as under `artery dev`.
+
+Limits now: no `newUniqueId` (only `named` and `id(hex)`); no in-memory state between calls; an
+operation calling another object of its own class reaches its own layer, not the stub: wrap the
+call in `provide { chat.Room.Stub } { .. }` and add `artery.ObjectHost` to the layer's `needs`
+(checked under `artery dev`); other classes' stubs are provided already; one failure type per operation;
+`list` and SQL results are read whole; no WebSocket auto-response or binary sends; no
+`blockConcurrencyWhile`, `getByName` or location hints; the storage fake has no SQL engine.
+
 ## Tooling
 
 `bin/artery.mjs`, a small Node CLI like cgull's:
@@ -434,6 +549,7 @@ js/shim.mjs     the JS host: instance pool, JSPI imports, marshalling (copied in
 bin/artery.mjs  the CLI; template/ is what `artery new` copies
 tests/refusals/ compile-fail fixtures + check.sh
 examples/notes/ a KV app with tests (its worker/ entry is hand-written; run with js/dev.mjs)
+examples/chat/  chat rooms as Durable Objects (SQL, KV, alarms, WebSockets)
 examples/bench/ the deployed bench app, its JS twin, load.mjs and cpu.mjs
 ```
 
@@ -541,7 +657,8 @@ roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
    `.clone()` of a `get_view` result stays a view. Worth reporting upstream.
 7. **Data copies:** every value crosses as bytes into a fresh Blood buffer; fine for pages and
    rows, worth revisiting for large bodies (streaming, R2).
-8. **Not done:** cron triggers, Durable Objects, queues, streaming bodies, cookies/sessions.
+8. **Not done:** cron triggers, queues, streaming bodies, sessions; for Durable Objects see
+   "Limits now" in their section.
 
 ## Decisions for Matthew
 
@@ -550,5 +667,7 @@ roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
   `@artery.html`, `artery.Routes`, `artery.Kv`.
 - **Distribution:** npm `file:`/Git for the CLI, and a Blood Git dependency for the packages,
   once there is a repo.
-- **Next priorities:** the CPU gap, more route parameter sources, cron/DOs, or a Book-style
-  docs site like cgull's.
+- **Durable Objects:** stateless calls on pooled instances (state lives in storage) rather than
+  an instance per object; operations take the object first; SQLite-backed classes only.
+- **Next priorities:** cron triggers and queues, Durable Object unique ids and per-object state,
+  or a Book-style docs site like cgull's.

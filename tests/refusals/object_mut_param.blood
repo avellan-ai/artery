@@ -1,0 +1,7 @@
+/// expect: parameter `names` is `mut`
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn join(room: artery.Durable, mut names: Vec<str>) fails { artery.BindingError };
+}

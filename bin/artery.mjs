@@ -40,7 +40,7 @@ function config(root) {
 	const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 	const a = pkg.artery ?? die('package.json has no "artery" section');
 	const name = a.package ?? die('package.json "artery" needs "package" (the Blood package in app/)');
-	return { package: name, app: a.app ?? `${name}.App`, layer: a.layer ?? `${name}.App.Live` };
+	return { package: name, app: a.app ?? `${name}.App`, layer: a.layer ?? `${name}.App.Live`, objects: a.objects ?? {} };
 }
 
 // blood and clang: PATH first, then the usual install places.
@@ -84,7 +84,7 @@ const KINDS = { Kv: { type: "kv", what: "KV namespace", a: "a KV namespace", cf:
 	R2: { type: "r2", what: "R2 bucket", a: "an R2 bucket", cf: 'bindings.r2({ name: "<bucket>" })', wrangler: "r2_buckets" },
 	D1: { type: "d1", what: "D1 database", a: "a D1 database", cf: 'bindings.d1({ name: "<db>", id: "<database id>" })', wrangler: "d1_databases" } };
 
-// Every `@derive(artery.Kv|R2|D1) @artery.binding("NAME") pub service X` in app/ (tests aside), as
+// Every `@derive(artery.Kv|R2|D1|DurableObject) @artery.binding("NAME") pub service X` in app/ (tests aside), as
 // { service: "pkg.X", kind: "Kv", binding: "NAME", file }. A plain scan of the source, which
 // the compiler double-checks: a wrong guess here is a build error, not a silent gap.
 function bindingServices(root) {
@@ -97,13 +97,29 @@ function bindingServices(root) {
 		const item = /((?:@[\w.]+(?:\([^)]*\))?\s*)+)(?:pub\s+|priv\s+)?service\s+([A-Za-z_][\w.]*)/g;
 		for (let m; (m = item.exec(text)); ) {
 			const attrs = m[1];
-			const kind = /@derive\(([^)]*)\)/.exec(attrs)?.[1].split(",").map((x) => x.trim()).map((x) => /^artery\.(Kv|R2|D1)$/.exec(x)?.[1]).find(Boolean);
+			const kind = /@derive\(([^)]*)\)/.exec(attrs)?.[1].split(",").map((x) => x.trim()).map((x) => /^artery\.(Kv|R2|D1|DurableObject)$/.exec(x)?.[1]).find(Boolean);
 			if (!kind) continue;
 			const binding = /@artery\.binding\(\s*(?:name\s*:\s*)?"([^"]*)"\s*\)/.exec(attrs)?.[1];
 			if (binding === undefined) continue; // the compiler says what's missing
 			const service = m[2].includes(".") || !ns ? m[2] : `${ns}.${m[2]}`;
 			out.push({ service, kind, binding, file: path.join("app", rel) });
 		}
+	}
+	return out;
+}
+
+// The Durable Object classes among the binding services, with the JS class each becomes (the
+// service's last name: chat.Room -> Room) and the layer that implements it inside the object
+// (<service>.Live, or package.json "artery": { "objects": { "chat.Room": "chat.Room.Impl" } }).
+function objectClasses(services, cfg) {
+	const out = [];
+	const seen = new Map();
+	for (const s of services) {
+		if (s.kind !== "DurableObject") continue;
+		const cls = s.service.split(".").pop();
+		if (seen.has(cls)) die(`${s.file}: ${s.service} and ${seen.get(cls)} would both export a Durable Object class named ${cls}; rename one`);
+		seen.set(cls, s.service);
+		out.push({ ...s, cls, layer: cfg.objects?.[s.service] ?? `${s.service}.Live` });
 	}
 	return out;
 }
@@ -119,42 +135,77 @@ async function configBindings(root) {
 		catch (e) { console.error(`artery: couldn't load ${f} to check bindings (${e.message}); skipping the check`); return null; }
 		const cfg = typeof mod.default === "function" ? await mod.default() : mod.default;
 		const env = cfg?.worker?.env ?? cfg?.env ?? {};
-		const got = {};
-		for (const [k, v] of Object.entries(env)) if (v && typeof v === "object" && typeof v.type === "string") got[k] = v.type;
-		return { file: f, bindings: got };
+		const got = {}, exportNames = {}, classes = {};
+		for (const [k, v] of Object.entries(env)) if (v && typeof v === "object" && typeof v.type === "string") {
+			got[k] = v.type;
+			if (v.type === "durable-object") exportNames[k] = v.exportName;
+		}
+		for (const [k, v] of Object.entries(cfg?.worker?.exports ?? {})) if (v?.type === "durable-object" && (v.state === undefined || v.state === "created")) classes[k] = v.storage ?? "";
+		return { file: f, bindings: got, exportNames, classes };
 	}
 	for (const f of ["wrangler.json", "wrangler.jsonc", "wrangler.toml"]) {
 		const file = path.join(root, f);
 		if (!fs.existsSync(file)) continue;
 		const text = fs.readFileSync(file, "utf8");
-		const got = {};
+		const got = {}, exportNames = {}, classes = {};
 		if (f.endsWith(".toml")) {
-			let table = "";
+			let table = "", doName = "";
 			for (const line of text.split("\n")) {
 				const t = /^\s*\[\[\s*([\w.]+)\s*\]\]/.exec(line);
 				if (t) { table = t[1]; continue; }
 				if (/^\s*\[/.test(line)) { table = ""; continue; }
 				const b = /^\s*binding\s*=\s*"([^"]+)"/.exec(line);
 				for (const k of Object.values(KINDS)) if (b && table === k.wrangler) got[b[1]] = k.type;
+				if (table === "durable_objects.bindings") {
+					const n = /^\s*name\s*=\s*"([^"]+)"/.exec(line), c = /^\s*class_name\s*=\s*"([^"]+)"/.exec(line);
+					if (n) { got[n[1]] = "durable-object"; doName = n[1]; }
+					if (c && doName) exportNames[doName] = c[1];
+				}
+				if (table === "migrations") {
+					const m = /^\s*new_sqlite_classes\s*=\s*\[([^\]]*)\]/.exec(line);
+					if (m) for (const c of m[1].matchAll(/"([^"]+)"/g)) classes[c[1]] = "sqlite";
+				}
 			}
+			for (const m of text.matchAll(/^\s*\[exports\.(\w+)\][^[]*?type\s*=\s*"durable-object"/gms)) classes[m[1]] = "sqlite";
 		} else {
 			let cfg;
 			try { cfg = JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (m, str) => str ?? "").replace(/,(\s*[}\]])/g, "$1")); }
 			catch (e) { console.error(`artery: couldn't parse ${f} to check bindings (${e.message}); skipping the check`); return null; }
 			for (const k of Object.values(KINDS)) for (const b of cfg[k.wrangler] ?? []) if (b?.binding) got[b.binding] = k.type;
+			for (const b of cfg.durable_objects?.bindings ?? []) if (b?.name) { got[b.name] = "durable-object"; exportNames[b.name] = b.class_name; }
+			for (const m of cfg.migrations ?? []) for (const c of [...(m.new_sqlite_classes ?? []), ...(m.new_classes ?? [])]) classes[c] = m.new_sqlite_classes?.includes(c) ? "sqlite" : "legacy-kv";
+			for (const [k, v] of Object.entries(cfg.exports ?? {})) if (v?.type === "durable-object") classes[k] = v.storage ?? "";
 		}
-		return { file: f, bindings: got };
+		return { file: f, bindings: got, exportNames, classes };
 	}
 	return null;
 }
 
-// Each binding service's name must be a binding of its kind in the Worker's config.
-async function checkBindings(root, services) {
+// Each binding service's name must be a binding of its kind in the Worker's config. A Durable
+// Object class must be declared (with SQLite storage: that is its migration); its env binding
+// may be left out, since the shim falls back to ctx.exports.<Class>, but one that's there must
+// name the class.
+async function checkBindings(root, services, objects = []) {
 	if (!services.length) return;
 	const cfg = await configBindings(root);
 	if (!cfg) { console.error("artery: no cloudflare.config.ts or wrangler config found; not checking binding names"); return; }
 	const problems = [];
+	const ts = cfg.file.startsWith("cloudflare.config");
+	for (const o of objects) {
+		const where = `${o.file}: ${o.service} is a Durable Object class (${o.cls}, @artery.binding("${o.binding}"))`;
+		const storage = cfg.classes?.[o.cls];
+		if (storage === undefined) {
+			problems.push(`${where}, but ${cfg.file} doesn't declare it (${ts ? `add ${o.cls}: exports.durableObject({ storage: "sqlite" }) to worker.exports` : `add "exports": { "${o.cls}": { "type": "durable-object", "storage": "sqlite" } }, or a migration with new_sqlite_classes: ["${o.cls}"]`})`);
+		} else if (storage !== "sqlite") {
+			problems.push(`${where}, but ${cfg.file} gives it ${storage || "no"} storage; Artery's objects use SQLite storage (storage: "sqlite")`);
+		}
+		const have = cfg.bindings[o.binding];
+		if (have === undefined) continue;
+		if (have !== "durable-object") problems.push(`${where}, but ${o.binding} in ${cfg.file} is a "${have}" binding`);
+		else if (cfg.exportNames?.[o.binding] && cfg.exportNames[o.binding] !== o.cls) problems.push(`${where}, but ${o.binding} in ${cfg.file} is bound to class ${cfg.exportNames[o.binding]}`);
+	}
 	for (const s of services) {
+		if (s.kind === "DurableObject") continue;
 		const k = KINDS[s.kind];
 		const have = cfg.bindings[s.binding];
 		if (have === k.type) continue;
@@ -178,7 +229,10 @@ async function checkBindings(root, services) {
 function prepare(root) {
 	const c = config(root);
 	c.services = bindingServices(root);
-	const live = c.services.map((x) => `${x.service}.Live, `).join("");
+	c.objectClasses = objectClasses(c.services, c);
+	const plain = c.services.filter((x) => x.kind !== "DurableObject");
+	const live = plain.map((x) => `${x.service}.Live, `).join("");
+	const stubs = c.objectClasses.map((x) => `${x.service}.Stub, `).join("");
 	const dir = path.join(root, ".artery");
 	fs.mkdirSync(dir, { recursive: true });
 	for (const p of ["artery", "artery_host"]) {
@@ -194,7 +248,7 @@ Package {
         Dep { name: "${c.package}" }
     ]
     ffi: Ffi {
-        symbols: ["artery_handle", "artery_route", "artery_needs"]
+        symbols: ["artery_handle", "artery_route", "artery_needs", "artery_object"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }
@@ -205,7 +259,7 @@ namespace ${c.package}.worker
 
 @export("artery_handle")
 pub fn artery_handle(req: [u8]) -> u32 {
-    provide { artery.host.Worker, ${live}${c.layer} } {
+    provide { artery.host.Worker, ${live}${stubs}${c.layer} } {
         artery.host.respond(${c.app}.handle(artery.host.request(req)))
     }
     0
@@ -228,24 +282,45 @@ pub fn artery_needs() -> u32 {
     }
     0
 }
+
+/// A call to one of the app's Durable Objects, inside it: the class's dispatch, with its own
+/// layer (the others' are stubs, so a call to another object goes to that object).
+@export("artery_object")
+pub fn artery_object(req: [u8]) -> u32 {
+    let call: artery.host.ObjectCall = artery.host.object_call(req)
+${c.objectClasses.map((o) => `    if call.object.binding == "${o.binding}" {
+        provide { artery.host.Worker, ${live}${c.objectClasses.filter((x) => x !== o).map((x) => `${x.service}.Stub, `).join("")}${o.layer} } {
+            try { artery.host.object_reply(${o.service}.dispatch(call.object, call.op, call.args)?) } catch { e => artery.host.object_fail(e) }
+        }
+        return 0
+    }
+`).join("")}    provide { artery.host.Sys } {
+        artery.host.object_fail(artery.BindingError { binding: call.object.binding.clone(), reason: "no Durable Object class is bound as \\"\${call.object.binding}\\"" })
+    }
+    0
+}
 `);
 	return c;
 }
 
-const WORKER_JS = `// Written by artery build.
-import { blood } from "./shim.mjs";
+// build/worker.js: the fetch handler, and a class per Durable Object.
+function workerJs(objects) {
+	const map = objects.map((o) => `${o.binding}: "${o.cls}"`).join(", ");
+	return `// Written by artery build.
+${objects.length ? `import { DurableObject } from "cloudflare:workers";\n` : ""}import { blood } from "./shim.mjs";
 import app from "./app.wasm";
 
-const handle = blood(app);
+const handle = blood(app${objects.length ? `, { objects: { ${map} } }` : ""});
 
 export default {
-	fetch: (request, env) => handle(request, env),
+	fetch: (request, env, ctx) => handle(request, env, ctx),
 };
-`;
+${objects.map((o) => `\n/** ${o.service}, implemented by ${o.layer}. */\nexport class ${o.cls} extends handle.objectClass(DurableObject, "${o.binding}") {}\n`).join("")}`;
+}
 
 async function build(root, { debug = false, quiet = false } = {}) {
 	const c = prepare(root);
-	await checkBindings(root, c.services);
+	await checkBindings(root, c.services, c.objectClasses);
 	const out = path.join(root, "build");
 	fs.mkdirSync(out, { recursive: true });
 	const wasm = path.join(out, "app.wasm");
@@ -263,7 +338,7 @@ async function build(root, { debug = false, quiet = false } = {}) {
 	fs.rmSync(tmp);
 	if (!fs.existsSync(wasm) || !bytes.equals(fs.readFileSync(wasm))) fs.writeFileSync(wasm, bytes);
 	writeIfChanged(path.join(out, "shim.mjs"), fs.readFileSync(path.join(ROOT, "js", "shim.mjs"), "utf8"));
-	writeIfChanged(path.join(out, "worker.js"), WORKER_JS);
+	writeIfChanged(path.join(out, "worker.js"), workerJs(c.objectClasses));
 	return { wasm, size: bytes.length };
 }
 

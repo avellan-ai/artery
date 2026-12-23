@@ -1,0 +1,5 @@
+/// artery-chat: chat rooms, one Durable Object each.
+Package {
+    name: "chat"
+    deps: [Dep { name: "artery" }]
+}

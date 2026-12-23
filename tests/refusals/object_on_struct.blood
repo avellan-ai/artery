@@ -1,0 +1,7 @@
+/// expect: `artery.DurableObject` can only be derived for a service
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub struct artery.refusals.Room {
+    name: str
+}

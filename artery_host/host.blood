@@ -25,6 +25,24 @@ pub extern service artery.host.Sys {
     fn log(level: u32, line: [u8]) = "artery_log";
     /// Hands the shim a piece of text it asked for (the route table of `artery_needs`).
     fn give(text: [u8]) = "artery_give";
+    /// A call to a Durable Object (JSPI: waits for its answer).
+    fn do_call(binding: [u8], name: [u8], id: [u8], op: [u8], args: [u8]) -> i32 = "artery_do_call";
+    /// The Durable Object's own storage; `who` is "binding\nname\nid", checked against the object
+    /// the call runs in.
+    fn st_get(who: [u8], key: [u8]) -> i32 = "artery_st_get";
+    fn st_put(who: [u8], key: [u8], value: [u8]) -> i32 = "artery_st_put";
+    fn st_delete(who: [u8], key: [u8]) -> i32 = "artery_st_delete";
+    fn st_list(who: [u8], prefix: [u8], start: [u8], limit: u32) -> i32 = "artery_st_list";
+    fn st_sql(who: [u8], query: [u8], params: [u8], rows: u32) -> i32 = "artery_st_sql";
+    fn st_alarm_set(who: [u8], ms: u64, relative: u32) -> i32 = "artery_st_alarm_set";
+    fn st_alarm_get(who: [u8]) -> i32 = "artery_st_alarm_get";
+    fn st_alarm_delete(who: [u8]) -> i32 = "artery_st_alarm_delete";
+    /// The object's WebSockets (hibernatable: kept by the runtime, tagged with their ids).
+    fn ws_send(who: [u8], socket: [u8], text: [u8]) -> i32 = "artery_ws_send";
+    fn ws_list(who: [u8]) -> i32 = "artery_ws_list";
+    fn ws_close(who: [u8], socket: [u8], code: u32, reason: [u8]) -> i32 = "artery_ws_close";
+    /// The answer to a Durable Object call: `ok` 1 with the result's JSON, 0 with the reason.
+    fn object_reply(ok: u32, text: [u8]) = "artery_object_reply";
 }
 
 /// The bytes a call left with the shim, `n` long.
@@ -153,10 +171,129 @@ pub layer artery.R2Host.Live: artery.R2Host needs { artery.host.Sys } {
     }
 }
 
+pub layer artery.ObjectHost.Live: artery.ObjectHost needs { artery.host.Sys } {
+    fn call(obj: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.do_call(obj.binding, obj.name, obj.id, op, args)
+        if n < 0 { fail failed(obj.binding, n) }
+        taken(n)
+    }
+}
+
+priv fn who(o: artery.Durable) -> str {
+    "${o.binding}\n${o.name}\n${o.id}"
+}
+
+pub layer artery.Storage.Live: artery.Storage needs { artery.host.Sys } {
+    fn get(obj: artery.Durable, key: str) -> Option<str> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_get(who(obj), key)
+        if n == -1 { return .None }
+        if n < 0 { fail failed(obj.binding, n) }
+        .Some(taken(n))
+    }
+    fn put(obj: artery.Durable, key: str, value: str) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_put(who(obj), key, value)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+    fn delete(obj: artery.Durable, key: str) -> bool fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_delete(who(obj), key)
+        if n < 0 { fail failed(obj.binding, n) }
+        n == 1
+    }
+    fn list(obj: artery.Durable, opts: artery.StorageList) -> Vec<artery.Stored> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_list(who(obj), opts.prefix, opts.start, small(opts.limit))
+        if n < 0 { fail failed(obj.binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { artery.decode_stored(bytes)? } catch { std.Malformed { .. } => fail malformed(obj.binding) }
+    }
+    fn sql(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_sql(who(obj), query, artery.encode_values(params).view_of(), 1)
+        if n < 0 { fail failed(obj.binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { artery.decode_rows(bytes)? } catch { std.Malformed { .. } => fail malformed(obj.binding) }
+    }
+    fn exec(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_sql(who(obj), query, artery.encode_values(params).view_of(), 0)
+        if n < 0 { fail failed(obj.binding, n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { artery.decode_run(bytes)? } catch { std.Malformed { .. } => fail malformed(obj.binding) }
+    }
+    fn set_alarm(obj: artery.Durable, at_ms: u64) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_alarm_set(who(obj), at_ms, 0)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+    fn set_alarm_in(obj: artery.Durable, delay_ms: u64) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_alarm_set(who(obj), delay_ms, 1)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+    fn alarm_at(obj: artery.Durable) -> Option<u64> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_alarm_get(who(obj))
+        if n == -1 { return .None }
+        if n < 0 { fail failed(obj.binding, n) }
+        .Some(std.num.parse_u64(taken(n)) ?? 0)
+    }
+    fn cancel_alarm(obj: artery.Durable) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.st_alarm_delete(who(obj))
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+}
+
+pub layer artery.Sockets.Live: artery.Sockets needs { artery.host.Sys } {
+    fn send(obj: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.ws_send(who(obj), socket.id, text)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+    fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.ws_list(who(obj))
+        if n < 0 { fail failed(obj.binding, n) }
+        let out: Vec<artery.Socket> = []
+        if n == 0 { return out }
+        let text: str = taken(n)
+        for id in text.split("\n") { if id.len() > 0 { out.push(artery.Socket { id: id.clone() }) } }
+        out
+    }
+    fn close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.ws_close(who(obj), socket.id, small(code), reason)
+        if n < 0 { fail failed(obj.binding, n) }
+    }
+}
+
+/// A call the shim hands a Durable Object's entry (`artery_object`): which object, the
+/// operation, and its arguments.
+pub struct artery.host.ObjectCall {
+    pub object: artery.Durable
+    pub op: str
+    pub args: str
+}
+
+/// The call in `bytes`: binding, name, id, op and args, each u32 length + UTF-8.
+pub fn artery.host.object_call(bytes: [u8]) -> artery.host.ObjectCall {
+    let at: u64 = 0
+    try {
+        let binding: str = artery.wire_str(bytes, mut at)?
+        let name: str = artery.wire_str(bytes, mut at)?
+        let id: str = artery.wire_str(bytes, mut at)?
+        let op: str = artery.wire_str(bytes, mut at)?
+        let args: str = artery.wire_str(bytes, mut at)?
+        artery.host.ObjectCall { object: artery.Durable { binding, name, id }, op, args }
+    } catch {
+        std.Malformed { .. } => artery.host.ObjectCall { object: artery.Durable { binding: "" }, op: "", args: "" },
+    }
+}
+
+/// Answers a Durable Object call with its result's JSON.
+pub fn artery.host.object_reply(text: str) needs { artery.host.Sys } {
+    artery.host.Sys.object_reply(1, text)
+}
+
+/// Answers a Durable Object call with a failure.
+pub fn artery.host.object_fail(e: artery.BindingError) needs { artery.host.Sys } {
+    artery.host.Sys.object_reply(0, e.reason)
+}
+
 /// The Worker's host layers, for the module's entry. The app's own binding services' `.Live`
 /// layers sit beside it: `provide { artery.host.Worker, my.Notes.Live, my.App.Live }` (the
 /// generated entry writes this).
-pub bundle artery.host.Worker = { artery.host.Sys, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live }
+pub bundle artery.host.Worker = { artery.host.Sys, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
 
 /// The request the shim passed to the export.
 pub fn artery.host.request(bytes: [u8]) -> artery.Request {

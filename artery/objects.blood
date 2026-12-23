@@ -1,0 +1,677 @@
+/// Durable Objects as services. A class of objects is a service whose operations each take the
+/// object they run on first; a layer implements them, and runs inside the object:
+///
+///     @derive(artery.DurableObject) @artery.binding("ROOMS")
+///     pub service Room {
+///         fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError };
+///         fn history(room: artery.Durable) -> Vec<str> fails { artery.BindingError };
+///         fn alarm(room: artery.Durable) fails { artery.BindingError };   // optional
+///     }
+///
+///     pub layer Room.Live: Room needs { artery.Storage } {
+///         fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError } {
+///             let n: u64 = (std.num.parse_u64(room.get("count")? ?? "0") ?? 0) + 1
+///             room.put("count", "$n")?
+///             n
+///         }
+///         ..
+///     }
+///
+/// A Worker route that `needs { Room }` calls `Room.join(Room.named("lobby"), "matt")?`: the
+/// derived `Room.Stub` layer (what the Worker provides for `Room`) sends the call to the object
+/// named "lobby", where `Room.Live` runs it. Arguments and results cross as JSON, so each must be
+/// a `std.Json` type (str, numbers, bool, Vec, Option, `@derive(std.Json)` structs).
+///
+/// The derive writes `Room.named(name)` and `Room.id(hex)` (which object), `Room.Stub`, and
+/// `Room.dispatch(room, op, args)`, which the generated Durable Object entry calls. Every
+/// operation fails with `artery.BindingError`: the call can always fail on the way.
+///
+/// Inside the object, its storage is reached through `artery.Storage`, written as methods on
+/// the object: `room.get(key)`, `room.put(key, value)`, `room.delete(key)`, `room.list(..)`,
+/// `room.sql(query, params)`, `room.exec(..)`, `room.set_alarm_in(ms)`. An `alarm` operation
+/// runs when the alarm fires. Nothing else is kept between calls: each call starts afresh, so
+/// what the object remembers is what it stored.
+///
+/// Tests provide the real layer with every object's storage in memory:
+/// `provide { artery.Testing, Room.Live, my.App.Live } { .. }`.
+namespace artery
+
+/// Which Durable Object: its class's binding, and its name (`Room.named`) or id (`Room.id`).
+/// Inside the object, its own: the binding, the id, and the name when it was made by name.
+@derive(Eq)
+pub struct artery.Durable {
+    pub binding: str
+    pub name: str = ""
+    pub id: str = ""
+}
+
+/// What a test's in-memory storage files the object under.
+pub fn artery.Durable.key(o: artery.Durable) -> str {
+    if o.id.len() > 0 { "${o.binding}/id:${o.id}" } else { "${o.binding}/name:${o.name}" }
+}
+
+/// `@derive(artery.DurableObject)` on a service, with `@artery.binding("NAME")`: a class of
+/// Durable Objects; see the namespace doc above.
+@deriver(
+    artery.derive_object,
+    attr_owner: artery.binding,
+    outputs: ["layer {T}.Stub", "fn {T}.named", "fn {T}.id", "fn {T}.dispatch"],
+    uses: [
+        artery.binding, artery.Durable, artery.ObjectHost, artery.BindingError,
+        artery.object_check, artery.object_result, artery.object_arg, artery.object_join, artery.object_arg_at,
+        artery.object_no_op, artery.object_runtime_only, artery.durable_named, artery.durable_id,
+    ],
+)
+pub trait DurableObject {}
+
+/// What the derived `.Stub` layers send calls through: on the Worker, the host
+/// (`artery.ObjectHost.Live`, in artery_host). `args` and the answer are the JSON texts of the
+/// arguments (one per line) and of the result.
+pub service artery.ObjectHost {
+    fn call(obj: artery.Durable, op: str, args: str) -> str fails { artery.BindingError };
+}
+
+// --- What derived code calls -----------------------------------------------------------------
+
+/// The `binding` class's object named `name` (what `Room.named` returns).
+pub fn artery.durable_named(binding: str, name: str) -> artery.Durable {
+    artery.Durable { binding: binding.clone(), name: name.clone() }
+}
+
+/// The `binding` class's object with id `id` (its hex form, `Room.id`).
+pub fn artery.durable_id(binding: str, id: str) -> artery.Durable {
+    artery.Durable { binding: binding.clone(), id: id.clone() }
+}
+
+/// `o`, when it is one of the `binding` class's objects.
+pub fn artery.object_check(o: artery.Durable, binding: str) -> artery.Durable fails { artery.BindingError } {
+    if o.binding != binding {
+        fail artery.BindingError { binding: binding.clone(), reason: "that object is one of ${o.binding}'s, not $binding's" }
+    }
+    o.clone()
+}
+
+/// An argument or result as JSON.
+pub fn artery.object_arg<T: std.Json>(v: T) -> str {
+    std.json.encode<T>(v)
+}
+
+/// Arguments, one JSON text per line (JSON text never holds a raw line break).
+pub fn artery.object_join(a: str, b: str) -> str {
+    "$a\n$b"
+}
+
+/// Argument `i` of `args`, decoded.
+pub fn artery.object_arg_at<T: std.Json>(args: str, i: u64, binding: str) -> T fails { artery.BindingError } {
+    let parts: Vec<str> = args.split("\n")
+    if i >= parts.len() { fail artery.BindingError { binding: binding.clone(), reason: "the call has too few arguments" } }
+    try { std.json.decode<T>(parts[i])? } catch {
+        e => fail artery.BindingError { binding: binding.clone(), reason: "argument ${i + 1} didn't decode: ${e.format()}" },
+    }
+}
+
+/// A call's result, decoded.
+pub fn artery.object_result<T: std.Json>(text: str, binding: str) -> T fails { artery.BindingError } {
+    try { std.json.decode<T>(text)? } catch {
+        e => fail artery.BindingError { binding: binding.clone(), reason: "the result didn't decode: ${e.format()}" },
+    }
+}
+
+/// What `dispatch` answers for an operation the class doesn't have.
+pub fn artery.object_no_op(binding: str, op: str) -> str fails { artery.BindingError } {
+    fail artery.BindingError { binding: binding.clone(), reason: "no operation `$op`" }
+}
+
+/// What a stub answers for an operation only the runtime calls (`alarm`).
+pub fn artery.object_runtime_only(binding: str, op: str) fails { artery.BindingError } {
+    let when: str = if op == "alarm" { "when the object's alarm fires" } else { "for the object's WebSockets" }
+    fail artery.BindingError { binding: binding.clone(), reason: "`$op` runs $when; it isn't called through the stub" }
+}
+
+// --- Storage ------------------------------------------------------------------------------------
+
+/// One stored key and its value.
+@derive(Eq)
+pub struct artery.Stored {
+    pub key: str
+    pub value: str
+}
+
+/// Which keys `list` returns, in key order: those starting with `prefix`, from `start` on
+/// (inclusive), at most `limit` (0 for all).
+pub struct artery.StorageList {
+    pub prefix: str = ""
+    pub start: str = ""
+    pub limit: u64 = 0
+}
+
+/// A Durable Object's own storage (SQLite-backed): key-value, SQL and its alarm. Each operation
+/// names the object; inside it, that's the object the call runs on (the host refuses another).
+/// Usually written as methods on the object: `room.get(key)`.
+pub service artery.Storage {
+    fn get(obj: artery.Durable, key: str) -> Option<str> fails { artery.BindingError };
+    fn put(obj: artery.Durable, key: str, value: str) fails { artery.BindingError };
+    /// Whether there was a value.
+    fn delete(obj: artery.Durable, key: str) -> bool fails { artery.BindingError };
+    fn list(obj: artery.Durable, opts: artery.StorageList) -> Vec<artery.Stored> fails { artery.BindingError };
+    /// A statement's rows (`ctx.storage.sql.exec`).
+    fn sql(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError };
+    /// A statement run for its effect: rows written, and the last inserted rowid.
+    fn exec(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError };
+    /// The alarm, at `at_ms` (milliseconds since the epoch), replacing any other.
+    fn set_alarm(obj: artery.Durable, at_ms: u64) fails { artery.BindingError };
+    /// The alarm, `delay_ms` from now.
+    fn set_alarm_in(obj: artery.Durable, delay_ms: u64) fails { artery.BindingError };
+    fn alarm_at(obj: artery.Durable) -> Option<u64> fails { artery.BindingError };
+    fn cancel_alarm(obj: artery.Durable) fails { artery.BindingError };
+}
+
+pub fn artery.Durable.get(o: artery.Durable, key: str) -> Option<str> needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.get(o, key)?
+}
+pub fn artery.Durable.put(o: artery.Durable, key: str, value: str) needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.put(o, key, value)?
+}
+pub fn artery.Durable.delete(o: artery.Durable, key: str) -> bool needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.delete(o, key)?
+}
+pub fn artery.Durable.list(o: artery.Durable, opts: artery.StorageList) -> Vec<artery.Stored> needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.list(o, opts)?
+}
+pub fn artery.Durable.sql(o: artery.Durable, query: str, params: Vec<artery.Value>) -> Vec<artery.Row> needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.sql(o, query, params)?
+}
+pub fn artery.Durable.exec(o: artery.Durable, query: str, params: Vec<artery.Value>) -> artery.D1Run needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.exec(o, query, params)?
+}
+pub fn artery.Durable.set_alarm(o: artery.Durable, at_ms: u64) needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.set_alarm(o, at_ms)?
+}
+pub fn artery.Durable.set_alarm_in(o: artery.Durable, delay_ms: u64) needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.set_alarm_in(o, delay_ms)?
+}
+pub fn artery.Durable.alarm_at(o: artery.Durable) -> Option<u64> needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.alarm_at(o)?
+}
+pub fn artery.Durable.cancel_alarm(o: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
+    artery.Storage.cancel_alarm(o)?
+}
+
+/// Lets a test read and set what `artery.Storage.Memory` holds beyond the stored values: the
+/// alarm an object set (it never fires by itself: call the `alarm` operation), the rows a SQL
+/// statement answers, and the statements that ran.
+pub service artery.StorageControl {
+    fn alarm_of(obj: artery.Durable) -> Option<u64>;
+    fn answer_sql(query: str, rows: Vec<artery.Row>);
+    fn sql_log() -> Vec<str>;
+}
+
+priv struct StorageState {
+    values: Map<str, Map<str, str>>
+    alarms: Map<str, u64>
+    answers: Map<str, Vec<artery.Row>>
+    log: Vec<str>
+}
+
+/// Every object's storage in memory, for tests (in `artery.Testing`). Key-value storage is real;
+/// SQL is not an engine (as with `artery.D1Memory.Fake`: canned answers and a log); the clock
+/// stands at 0, so `set_alarm_in(ms)` sets the alarm at `ms`.
+pub layer artery.Storage.Memory: artery.Storage, artery.StorageControl {
+    let state: std.sync.Shared<std.sync.Mutex<StorageState>> =
+        std.sync.Shared.new_mutex<StorageState>(StorageState { values: Map.new(), alarms: Map.new(), answers: Map.new(), log: [] })
+    fn get(obj: artery.Durable, key: str) -> Option<str> fails { artery.BindingError } {
+        let got: Option<str> = .None
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            if st.values.get_view(obj.key()) is .Some(m) { got = m.lookup(key) }
+        }
+        got
+    }
+    fn put(obj: artery.Durable, key: str, value: str) fails { artery.BindingError } {
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            let m: Map<str, str> = st.values.lookup(obj.key()) ?? Map.new()
+            m.insert(key.clone(), value.clone())
+            st.values.insert(obj.key(), m)
+        }
+    }
+    fn delete(obj: artery.Durable, key: str) -> bool fails { artery.BindingError } {
+        let had: bool = false
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            if st.values.lookup(obj.key()) is .Some(m) {
+                had = m.lookup(key) is .Some(_)
+                let rest: Map<str, str> = Map.new()
+                for k in m.keys() { if k != key { rest.insert(k.clone(), m.lookup(k) ?? "") } }
+                st.values.insert(obj.key(), rest)
+            }
+        }
+        had
+    }
+    fn list(obj: artery.Durable, opts: artery.StorageList) -> Vec<artery.Stored> fails { artery.BindingError } {
+        let keys: Vec<str> = []
+        let m: Map<str, str> = Map.new()
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            m = st.values.lookup(obj.key()) ?? Map.new()
+        }
+        for k in m.keys() {
+            if k.starts_with(opts.prefix) && !(std.text.cmp(k, opts.start) is std.Ordering.Less) { keys.push(k.clone()) }
+        }
+        let sorted: Vec<str> = artery.sorted_strs(keys)
+        let out: Vec<artery.Stored> = []
+        for k in sorted {
+            if opts.limit > 0 && out.len() >= opts.limit { break }
+            out.push(artery.Stored { key: k.clone(), value: m.lookup(k) ?? "" })
+        }
+        out
+    }
+    fn sql(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> Vec<artery.Row> fails { artery.BindingError } {
+        let _ = obj
+        let got: Vec<artery.Row> = []
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            st.log.push(artery.d1_describe(query, params))
+            got = st.answers.lookup(query) ?? []
+        }
+        got
+    }
+    fn exec(obj: artery.Durable, query: str, params: Vec<artery.Value>) -> artery.D1Run fails { artery.BindingError } {
+        let _ = obj
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => st.log.push(artery.d1_describe(query, params)) }
+        artery.D1Run { changes: 1 }
+    }
+    fn set_alarm(obj: artery.Durable, at_ms: u64) fails { artery.BindingError } {
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => st.alarms.insert(obj.key(), at_ms) }
+    }
+    fn set_alarm_in(obj: artery.Durable, delay_ms: u64) fails { artery.BindingError } {
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => st.alarms.insert(obj.key(), delay_ms) }
+    }
+    fn alarm_at(obj: artery.Durable) -> Option<u64> fails { artery.BindingError } {
+        let got: Option<u64> = .None
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => got = st.alarms.lookup(obj.key()) }
+        got
+    }
+    fn cancel_alarm(obj: artery.Durable) fails { artery.BindingError } {
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st =>
+            let rest: Map<str, u64> = Map.new()
+            for k in st.alarms.keys() { if k != obj.key() { rest.insert(k.clone(), st.alarms.lookup(k) ?? 0) } }
+            st.alarms = rest
+        }
+    }
+    fn alarm_of(obj: artery.Durable) -> Option<u64> {
+        let got: Option<u64> = .None
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => got = st.alarms.lookup(obj.key()) }
+        got
+    }
+    fn answer_sql(query: str, rows: Vec<artery.Row>) {
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => st.answers.insert(query.clone(), rows.clone()) }
+    }
+    fn sql_log() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<StorageState, ()>(state) { mut st => out = st.log.clone() }
+        out
+    }
+}
+
+/// `v` in byte order (selection by insertion: test-sized lists).
+pub fn artery.sorted_strs(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in v {
+        let next: Vec<str> = []
+        let placed: bool = false
+        for x in out {
+            if !placed && std.text.cmp(s, x) is std.Ordering.Less { next.push(s.clone()); placed = true }
+            next.push(x.clone())
+        }
+        if !placed { next.push(s.clone()) }
+        out = next
+    }
+    out
+}
+
+/// A list page from the host: u32 count, then key and value (u32 length + UTF-8) each.
+pub fn artery.decode_stored(b: [u8]) -> Vec<artery.Stored> fails { std.Malformed } {
+    let at: u64 = 0
+    let n: u64 = artery.wire_u32(b, mut at)?
+    let out: Vec<artery.Stored> = []
+    for _ in 0..n {
+        let key: str = artery.wire_str(b, mut at)?
+        let value: str = artery.wire_str(b, mut at)?
+        out.push(artery.Stored { key, value })
+    }
+    out
+}
+
+// --- WebSockets (hibernatable) ------------------------------------------------------------------
+
+/// A WebSocket connected to a Durable Object (Cloudflare's hibernation API: the object may be
+/// evicted while sockets stay open, and is started again for their next message).
+@derive(std.Json, Eq)
+pub struct artery.Socket {
+    pub id: str
+}
+
+/// The response a Worker route answers with to connect a WebSocket upgrade request to `room`:
+/// the shim hands the request to the object, which accepts the socket and answers 101. The
+/// class's `on_connect`, `on_message` and `on_close` operations, when it declares them, run
+/// for it. A request that isn't a WebSocket upgrade gets a 426.
+pub fn artery.websocket(room: artery.Durable) -> artery.Response {
+    let res: artery.Response = artery.Response.text(200, "")
+    res.headers.set("x-artery-ws-binding", room.binding)
+    res.headers.set("x-artery-ws-name", artery.url_encode(room.name))
+    res.headers.set("x-artery-ws-id", room.id)
+    res
+}
+
+/// The object's open sockets: send to them, list them, close them. Only inside the object.
+pub service artery.Sockets {
+    fn send(obj: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError };
+    fn close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
+}
+
+pub fn artery.Durable.send(o: artery.Durable, socket: artery.Socket, text: str) needs { artery.Sockets } fails { artery.BindingError } {
+    artery.Sockets.send(o, socket, text)?
+}
+pub fn artery.Durable.sockets(o: artery.Durable) -> Vec<artery.Socket> needs { artery.Sockets } fails { artery.BindingError } {
+    artery.Sockets.sockets(o)?
+}
+pub fn artery.Durable.close(o: artery.Durable, socket: artery.Socket, code: u64, reason: str) needs { artery.Sockets } fails { artery.BindingError } {
+    artery.Sockets.close(o, socket, code, reason)?
+}
+/// `text` to every open socket.
+pub fn artery.Durable.broadcast(o: artery.Durable, text: str) needs { artery.Sockets } fails { artery.BindingError } {
+    for sk in artery.Sockets.sockets(o)? { artery.Sockets.send(o, sk, text)? }
+}
+
+/// Lets a test stand in for clients: open a socket on an object (then call the class's
+/// `on_message` with it), and read what the object sent and whether it closed it.
+pub service artery.SocketsControl {
+    fn open(obj: artery.Durable) -> artery.Socket;
+    fn sent(socket: artery.Socket) -> Vec<str>;
+    fn is_open(socket: artery.Socket) -> bool;
+}
+
+priv struct SocketsState {
+    open: Map<str, Vec<str>>
+    sent: Map<str, Vec<str>>
+    next: u64
+}
+
+/// Sockets in memory, for tests (in `artery.Testing`).
+pub layer artery.Sockets.Memory: artery.Sockets, artery.SocketsControl {
+    let state: std.sync.Shared<std.sync.Mutex<SocketsState>> =
+        std.sync.Shared.new_mutex<SocketsState>(SocketsState { open: Map.new(), sent: Map.new(), next: 0 })
+    fn send(obj: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        let ok: bool = false
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            ok = (st.open.lookup(obj.key()) ?? []).contains(socket.id)
+            if ok {
+                let got: Vec<str> = st.sent.lookup(socket.id) ?? []
+                got.push(text.clone())
+                st.sent.insert(socket.id.clone(), got)
+            }
+        }
+        if !ok { fail artery.BindingError { binding: obj.binding.clone(), reason: "socket ${socket.id} isn't open on this object" } }
+    }
+    fn sockets(obj: artery.Durable) -> Vec<artery.Socket> fails { artery.BindingError } {
+        let out: Vec<artery.Socket> = []
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            for id in st.open.lookup(obj.key()) ?? [] { out.push(artery.Socket { id: id.clone() }) }
+        }
+        out
+    }
+    fn close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        let _ = code
+        let _ = reason
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            let rest: Vec<str> = []
+            for id in st.open.lookup(obj.key()) ?? [] { if id != socket.id { rest.push(id.clone()) } }
+            st.open.insert(obj.key(), rest)
+        }
+    }
+    fn open(obj: artery.Durable) -> artery.Socket {
+        let id: str = ""
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            st.next += 1
+            id = "socket-${st.next}"
+            let ids: Vec<str> = st.open.lookup(obj.key()) ?? []
+            ids.push(id.clone())
+            st.open.insert(obj.key(), ids)
+        }
+        artery.Socket { id }
+    }
+    fn sent(socket: artery.Socket) -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st => out = st.sent.lookup(socket.id) ?? [] }
+        out
+    }
+    fn is_open(socket: artery.Socket) -> bool {
+        let found: bool = false
+        std.sync.Shared.with_mutex<SocketsState, ()>(state) { mut st =>
+            for k in st.open.keys() { if (st.open.lookup(k) ?? []).contains(socket.id) { found = true } }
+        }
+        found
+    }
+}
+
+// --- The derive ---------------------------------------------------------------------------------
+
+priv struct OUses {
+    durable: std.meta.Def
+    host: std.meta.Def
+    check: std.meta.Def
+    result: std.meta.Def
+    arg: std.meta.Def
+    join: std.meta.Def
+    arg_at: std.meta.Def
+    no_op: std.meta.Def
+    runtime_only: std.meta.Def
+    named: std.meta.Def
+    by_id: std.meta.Def
+}
+
+priv fn orefuse(reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: "", reason: reason.clone() }
+}
+
+priv fn is_unit(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(s, ty) is std.meta.TyNode.Unit
+}
+
+priv fn check_op(s: std.meta.Schema, target: str, op: std.meta.OpSig) fails { std.meta.Refused } {
+    let name: str = op.sig.name.clone()
+    if name == "named" || name == "id" || name == "dispatch" || name == "key" {
+        fail orefuse("`$target.$name` would collide with the derived `$target.$name`; rename the operation")
+    }
+    let first_ok: bool = op.sig.params.len() > 0 && named_path(s, op.sig.params[0].ty) == "artery.Durable"
+    if !first_ok {
+        fail orefuse("`$target.$name`'s first parameter is the object it runs on: write `fn $name(obj: artery.Durable, ..)`")
+    }
+    for i in 1..op.sig.params.len() {
+        let p = op.sig.params[i]
+        if std.meta.is_inout(p.convention) {
+            fail orefuse("`$target.$name`'s parameter `${p.name}` is `mut`, but arguments cross to the object as copies")
+        }
+        if named_path(s, p.ty) == "artery.Durable" { continue }
+    }
+    let fails_ok: bool = op.sig.fails.len() == 1 && std.meta.def_info(s, op.sig.fails[0]).path == "artery.BindingError"
+    if !fails_ok {
+        fail orefuse("`$target.$name` should be declared `fails { artery.BindingError }` (and only that): a call to an object can always fail on the way")
+    }
+    if name == "alarm" && (op.sig.params.len() != 1 || !is_unit(s, op.sig.return_type)) {
+        fail orefuse("`$target.alarm` runs when the object's alarm fires: declare it `fn alarm(obj: artery.Durable) fails { artery.BindingError };`")
+    }
+    let socket_shape: Vec<str> = if name == "on_connect" { ["artery.Socket"] }
+        else if name == "on_message" { ["artery.Socket", "str"] }
+        else if name == "on_close" { ["artery.Socket", "u64", "str"] }
+        else { [] }
+    if socket_shape.len() > 0 {
+        let ok: bool = op.sig.params.len() == socket_shape.len() + 1 && is_unit(s, op.sig.return_type)
+        if ok {
+            for i in 0..socket_shape.len() {
+                if ty_text(s, op.sig.params[i + 1].ty) != socket_shape[i] { ok = false }
+            }
+        }
+        if !ok {
+            let want: str = if name == "on_connect" { "fn on_connect(obj: artery.Durable, socket: artery.Socket)" }
+                else if name == "on_message" { "fn on_message(obj: artery.Durable, socket: artery.Socket, text: str)" }
+                else { "fn on_close(obj: artery.Durable, socket: artery.Socket, code: u64, reason: str)" }
+            fail orefuse("`$target.$name` runs for the object's WebSockets: declare it `$want fails { artery.BindingError };`")
+        }
+    }
+}
+
+/// `artery.durable_named("B", <param 0>)` (or `durable_id`).
+priv fn durable_of(mut b: std.meta.Builder, u: OUses, binding: str, by_name: bool) -> std.meta.Expr {
+    let bl: std.meta.Expr = lit(mut b, binding)
+    let p: std.meta.Expr = std.meta.param(mut b, 0u32)
+    call(mut b, if by_name { u.named } else { u.by_id }, [], [std.meta.read_arg(bl), std.meta.read_arg(p)])
+}
+
+/// The stub's body for `op`: the arguments as JSON lines, `ObjectHost.call`, the result decoded.
+priv fn stub_body(mut b: std.meta.Builder, s: std.meta.Schema, u: OUses, binding: str, op: std.meta.OpSig) -> std.meta.Expr {
+    if op.sig.name == "alarm" || op.sig.name == "on_connect" || op.sig.name == "on_message" || op.sig.name == "on_close" {
+        let bl: std.meta.Expr = lit(mut b, binding)
+        let on: std.meta.Expr = lit(mut b, op.sig.name)
+        let c: std.meta.Expr = call(mut b, u.runtime_only, [], [std.meta.read_arg(bl), std.meta.read_arg(on)])
+        return std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: c })
+    }
+    let p0: std.meta.Expr = std.meta.param(mut b, 0u32)
+    let bl: std.meta.Expr = lit(mut b, binding)
+    let checked: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate {
+        value: call(mut b, u.check, [], [std.meta.read_arg(p0), std.meta.read_arg(bl)]),
+    })
+    let args: std.meta.Expr = lit(mut b, "")
+    for i in 1..op.sig.params.len() {
+        let p = op.sig.params[i]
+        let v: std.meta.Expr = std.meta.param(mut b, i.to_u32())
+        let one: std.meta.Expr = call(mut b, u.arg, [unview(s, p.ty)], [std.meta.read_arg(v)])
+        args = if i == 1 { one } else { call(mut b, u.join, [], [std.meta.read_arg(args), std.meta.read_arg(one)]) }
+    }
+    let opname: std.meta.Expr = lit(mut b, op.sig.name)
+    let sent: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: u.host, type_args: [], has_member: true, member: "call",
+        args: [std.meta.read_arg(checked), std.meta.read_arg(opname), std.meta.read_arg(args)],
+    })
+    let got: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: sent })
+    if is_unit(s, op.sig.return_type) {
+        let unit: std.meta.Expr = std.meta.unit(mut b)
+        let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        return std.meta.let_expr(mut b, "object_out", str_ty, got, unit)
+    }
+    let bl2: std.meta.Expr = lit(mut b, binding)
+    let dec: std.meta.Expr = call(mut b, u.result, [op.sig.return_type], [std.meta.read_arg(got), std.meta.read_arg(bl2)])
+    std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
+}
+
+/// `if op == "<name>" { return <encoded result of T.<name>(obj, <decoded args>)> }`
+priv fn dispatch_arm(mut b: std.meta.Builder, s: std.meta.Schema, u: OUses, target: std.meta.Def, binding: str, op: std.meta.OpSig) -> std.meta.Expr {
+    let opv: std.meta.Expr = std.meta.param(mut b, 1u32)
+    let want: std.meta.Expr = lit(mut b, op.sig.name)
+    let cond: std.meta.Expr = std.meta.bin(mut b, std.meta.BinOp.Eq, opv, want)
+    let call_args: Vec<std.meta.CallArg> = [arg_of(op.sig.params[0].convention, std.meta.param(mut b, 0u32))]
+    for i in 1..op.sig.params.len() {
+        let p = op.sig.params[i]
+        let a: std.meta.Expr = std.meta.param(mut b, 2u32)
+        let at: std.meta.Expr = std.meta.u64_lit(mut b, i - 1)
+        let bl: std.meta.Expr = lit(mut b, binding)
+        let dec: std.meta.Expr = call(mut b, u.arg_at, [unview(s, p.ty)], [std.meta.read_arg(a), std.meta.read_arg(at), std.meta.read_arg(bl)])
+        let v: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: dec })
+        call_args.push(arg_of(p.convention, v))
+    }
+    let c: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: target, type_args: [], has_member: true, member: op.sig.name.clone(), args: call_args,
+    })
+    let ran: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: c })
+    let answer: std.meta.Expr = if is_unit(s, op.sig.return_type) {
+        let empty: std.meta.Expr = lit(mut b, "")
+        let ret: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: empty })
+        std.meta.block_tail(mut b, [ran], ret)
+    } else {
+        let enc: std.meta.Expr = call(mut b, u.arg, [op.sig.return_type], [std.meta.read_arg(ran)])
+        std.meta.push_expr(mut b, std.meta.ExprNode.Return { value: enc })
+    }
+    let unit: std.meta.Expr = std.meta.unit(mut b)
+    std.meta.if_expr(mut b, cond, answer, unit)
+}
+
+priv fn build_object(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let target: str = info.name.clone()
+    let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
+        fail orefuse("`artery.DurableObject` can only be derived for a service, like `pub service Room { fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError }; }`")
+    }
+    let u: OUses = OUses {
+        durable: std.meta.declared_use(s, "artery.Durable")?,
+        host: std.meta.declared_use(s, "artery.ObjectHost")?,
+        check: std.meta.declared_use(s, "artery.object_check")?,
+        result: std.meta.declared_use(s, "artery.object_result")?,
+        arg: std.meta.declared_use(s, "artery.object_arg")?,
+        join: std.meta.declared_use(s, "artery.object_join")?,
+        arg_at: std.meta.declared_use(s, "artery.object_arg_at")?,
+        no_op: std.meta.declared_use(s, "artery.object_no_op")?,
+        runtime_only: std.meta.declared_use(s, "artery.object_runtime_only")?,
+        named: std.meta.declared_use(s, "artery.durable_named")?,
+        by_id: std.meta.declared_use(s, "artery.durable_id")?,
+    }
+    let k: BindKind = BindKind { derive: "artery.DurableObject", what: "Durable Object", menu: [], host: u.host, memory: u.host }
+    let binding: str = binding_name(s, target, k, attrs)?
+    if ops.len() == 0 {
+        fail orefuse("`$target` declares no operations: list what its objects do, like `fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError };`")
+    }
+    for op in ops { check_op(s, target, op)? }
+
+    let b = std.meta.builder(s)
+    let durable_ty: std.meta.Ty = std.meta.named_ty(mut b, u.durable)
+    let items: Vec<std.meta.Item> = []
+    for by_name in [true, false] {
+        let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        let body: std.meta.Expr = durable_of(mut b, u, binding, by_name)
+        let dty: std.meta.Ty = std.meta.named_ty(mut b, u.durable)
+        items.push(std.meta.Item.Fn {
+            name: if by_name { "$target.named" } else { "$target.id" },
+            params: [std.meta.ParamSig { name: if by_name { "name" } else { "id" }, ty: str_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None }],
+            return_type: dty,
+            needs: [],
+            overflow: std.meta.OverflowMode.Default,
+            body,
+        })
+    }
+    let stub_ops: Vec<std.meta.ImplFn> = []
+    for op in ops {
+        stub_ops.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body: stub_body(mut b, s, u, binding, op) })
+    }
+    let host_ty: std.meta.Ty = std.meta.named_ty(mut b, u.host)
+    items.push(std.meta.Item.Layer { name: "$target.Stub", params: [], needs: [host_ty], ops: stub_ops })
+
+    let arms: Vec<std.meta.Expr> = []
+    for op in ops { arms.push(dispatch_arm(mut b, s, u, s.target, binding, op)) }
+    let bl: std.meta.Expr = lit(mut b, binding)
+    let opv: std.meta.Expr = std.meta.param(mut b, 1u32)
+    let none: std.meta.Expr = call(mut b, u.no_op, [], [std.meta.read_arg(bl), std.meta.read_arg(opv)])
+    let tail: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: none })
+    let dbody: std.meta.Expr = std.meta.block_tail(mut b, arms, tail)
+    let s1: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let s2: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let s3: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let target_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
+    items.push(std.meta.Item.Fn {
+        name: "$target.dispatch",
+        params: [
+            std.meta.ParamSig { name: "obj", ty: durable_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "op", ty: s1, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "args", ty: s2, convention: std.meta.Convention.Read, attrs: [], refined: .None },
+        ],
+        return_type: s3,
+        needs: [target_ty],
+        overflow: std.meta.OverflowMode.Default,
+        body: dbody,
+    })
+    std.meta.items(b, items)
+}
+
+@budget(max_steps: 5000000)
+pub fn artery.derive_object(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_object(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

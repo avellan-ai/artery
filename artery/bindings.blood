@@ -30,14 +30,14 @@ pub struct artery.BindingAttrs {
     pub name: str = ""
 }
 
-/// `@artery.binding("NAME")` on a `@derive(artery.Kv)`, `@derive(artery.R2)` or `@derive(artery.D1)`
-/// service: which Worker binding it is. Never derived itself.
+/// `@artery.binding("NAME")` on a `@derive(artery.Kv)`, `@derive(artery.R2)`, `@derive(artery.D1)`
+/// or `@derive(artery.DurableObject)` service: which Worker binding it is. Never derived itself.
 @deriver(artery.derive_binding_attr, attrs: artery.BindingAttrs)
 pub trait binding {}
 
 @budget(max_steps: 1000)
 pub fn artery.derive_binding_attr(s: std.meta.Schema) -> std.meta.DerivePlan {
-    std.meta.DerivePlan.Refuse { field: "", reason: "`@artery.binding(\"NAME\")` names the binding of a `@derive(artery.Kv)`, `@derive(artery.R2)` or `@derive(artery.D1)` service: derive one of those" }
+    std.meta.DerivePlan.Refuse { field: "", reason: "`@artery.binding(\"NAME\")` names the binding of a `@derive(artery.Kv)`, `@derive(artery.R2)`, `@derive(artery.D1)` or `@derive(artery.DurableObject)` service: derive one of those" }
 }
 
 /// The Worker's text variables and secrets (`env.NAME` when it is a string).
@@ -66,9 +66,9 @@ pub layer artery.Vars.Memory: artery.Vars, artery.VarsControl {
 
 /// What every binding's `.Memory` layer keeps its data in, plus the variables and fetch fakes:
 /// `provide { artery.Testing, Notes.Memory, my.App.Live } { .. }`.
-pub bundle artery.Testing = { artery.KvMemory.Store, artery.R2Memory.Store, artery.D1Memory.Fake, artery.Vars.Memory, artery.Fetch.Fake }
+pub bundle artery.Testing = { artery.KvMemory.Store, artery.R2Memory.Store, artery.D1Memory.Fake, artery.Vars.Memory, artery.Fetch.Fake, artery.Storage.Memory, artery.Sockets.Memory }
 
-// --- The binding derives (artery.Kv, artery.R2, artery.D1 share this) -------------------------------
+// --- The binding derives (artery.Kv, artery.R2, artery.D1 share this; artery.DurableObject reuses parts) -------------------------------
 
 /// One kind of binding, for the deriver: its trait's name, the operations a service of the
 /// kind may declare, and the two services its layers forward to (the Worker host's and the

@@ -1,0 +1,7 @@
+/// expect: `@derive(artery.DurableObject)` on `Room` needs the Worker binding it is: write @artery.binding("NAME")
+namespace artery.refusals
+
+@derive(artery.DurableObject)
+pub service artery.refusals.Room {
+    fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError };
+}

@@ -1,0 +1,7 @@
+/// expect: `Room.on_message` runs for the object's WebSockets
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn on_message(room: artery.Durable, text: str) fails { artery.BindingError };
+}

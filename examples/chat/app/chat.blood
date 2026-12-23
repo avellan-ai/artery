@@ -1,0 +1,217 @@
+/// artery-chat: chat rooms, each a Durable Object. A room keeps its messages in SQL, counts
+/// its visits in key-value storage, can post a reminder later with an alarm, and sends new
+/// messages live to the WebSockets connected to it. The Worker's
+/// routes reach a room through `chat.Room`, with `chat.Room.named(name)` saying which.
+namespace chat
+
+@derive(std.Json, Eq)
+pub struct chat.Message {
+    pub id: u64
+    pub who: str
+    pub text: str
+}
+
+/// What a room page shows.
+@derive(std.Json, Eq)
+pub struct chat.Summary {
+    pub visits: u64
+    pub messages: Vec<chat.Message>
+    pub reminder: str
+}
+
+/// One chat room. Every operation takes the room it runs on first.
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service chat.Room {
+    /// Adds a message; answers its number.
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError };
+    /// Counts a visit and answers the page's contents: the last `last` messages.
+    fn visit(room: artery.Durable, last: u64) -> chat.Summary fails { artery.BindingError };
+    /// Posts `text` as "reminder" in `seconds`.
+    fn remind(room: artery.Durable, text: str, seconds: u64) fails { artery.BindingError };
+    /// The alarm fired: post the reminder.
+    fn alarm(room: artery.Durable) fails { artery.BindingError };
+    /// A WebSocket joined (through `/rooms/{name}/live`).
+    fn on_connect(room: artery.Durable, socket: artery.Socket) fails { artery.BindingError };
+    /// A WebSocket sent a line: post it.
+    fn on_message(room: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError };
+    /// A WebSocket left.
+    fn on_close(room: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError };
+}
+
+/// The room itself: what runs inside the Durable Object.
+pub layer chat.Room.Live: chat.Room needs { artery.Storage, artery.Sockets } {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError } {
+        add(room, who, text)?
+    }
+
+    fn visit(room: artery.Durable, last: u64) -> chat.Summary fails { artery.BindingError } {
+        let visits: u64 = (std.num.parse_u64(room.get("visits")? ?? "0") ?? 0) + 1
+        room.put("visits", "$visits")?
+        schema(room)?
+        let rows: Vec<artery.Row> = room.sql(
+            "SELECT id, who, text FROM (SELECT id, who, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id",
+            [artery.Value.Int { value: last.to_i64() }],
+        )?
+        let messages: Vec<chat.Message> = []
+        for r in rows {
+            messages.push(chat.Message { id: r.int("id").to_u64(), who: r.text("who"), text: r.text("text") })
+        }
+        chat.Summary { visits, messages, reminder: room.get("reminder")? ?? "" }
+    }
+
+    fn remind(room: artery.Durable, text: str, seconds: u64) fails { artery.BindingError } {
+        room.put("reminder", text)?
+        room.set_alarm_in(seconds * 1000)?
+    }
+
+    fn alarm(room: artery.Durable) fails { artery.BindingError } {
+        let text: str = room.get("reminder")? ?? ""
+        if text.len() == 0 { return }
+        let _ = add(room, "reminder", text)?
+        let _ = room.delete("reminder")?
+    }
+
+    fn on_connect(room: artery.Durable, socket: artery.Socket) fails { artery.BindingError } {
+        let here: u64 = room.sockets()?.len()
+        room.send(socket, "welcome: $here here")?
+    }
+
+    fn on_message(room: artery.Durable, socket: artery.Socket, text: str) fails { artery.BindingError } {
+        let _ = socket
+        let _ = add(room, "live", text)?
+    }
+
+    fn on_close(room: artery.Durable, socket: artery.Socket, code: u64, reason: str) fails { artery.BindingError } {
+        let _ = socket
+        let _ = reason
+        room.broadcast("left ($code)")?
+    }
+}
+
+priv fn schema(room: artery.Durable) needs { artery.Storage } fails { artery.BindingError } {
+    let _ = room.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, who TEXT NOT NULL, text TEXT NOT NULL)", [])?
+}
+
+/// Stores a message and sends it to the room's sockets.
+priv fn add(room: artery.Durable, who: str, text: str) -> u64 needs { artery.Storage, artery.Sockets } fails { artery.BindingError } {
+    schema(room)?
+    let r: artery.D1Run = room.exec("INSERT INTO messages (who, text) VALUES (?, ?)", [
+        artery.Value.Text { value: who.clone() }, artery.Value.Text { value: text.clone() },
+    ])?
+    room.broadcast("$who: $text")?
+    r.last_row_id.to_u64()
+}
+
+// --- The Worker's pages ---------------------------------------------------------------------
+
+@derive(artery.Template)
+@artery.html("""
+    <!doctype html>
+    <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{content}</body></html>
+    """)
+pub struct Layout {
+    title: str
+    content: artery.SafeHtml
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <main>
+      <h1>Chat rooms</h1>
+      <form action="/rooms"><input name="name" placeholder="Room name"> <button>Go</button></form>
+    </main>
+    """)
+pub struct HomePage {
+    unused: str
+}
+
+@derive(artery.Template)
+@artery.html("""
+    <main>
+      <h1>{name}</h1>
+      <p>Visit number {visits}.{#if has_reminder} A reminder is set: <em>{reminder}</em>.{/if}</p>
+      <ol id="log">{#each messages as m}<li><b>{m.who}</b>: {m.text}</li>{/each}</ol>
+      <form method="post" action="/rooms/{name}"><input name="who" placeholder="You"> <input name="text" placeholder="Say something"> <button>Post</button></form>
+      <form method="post" action="/rooms/{name}/remind"><input name="text" placeholder="Remind us of"> in <input name="seconds" value="5" size="3"> seconds <button>Set</button></form>
+    </main>
+    <script>
+      const ws = new WebSocket(location.href.replace(/^http/, "ws") + "/live");
+      ws.onmessage = (e) => { const li = document.createElement("li"); li.textContent = e.data; document.getElementById("log").append(li); };
+    </script>
+    """)
+pub struct RoomPage {
+    name: str
+    visits: u64
+    messages: Vec<chat.Message>
+    has_reminder: bool
+    reminder: str
+}
+
+@derive(artery.Routes)
+pub service chat.App {
+    @artery.get("/")
+    fn home() -> artery.Response
+
+    /// The home page's form: `/rooms?name=lobby`.
+    @artery.get("/rooms")
+    fn find(@artery.from(query) name: str) -> artery.Response
+
+    @artery.get("/rooms/{name}")
+    fn room(name: str) -> artery.Response fails { artery.BindingError }
+
+    @artery.post("/rooms/{name}")
+    fn post(name: str, @artery.from(form) who: str, @artery.from(form) text: str) -> artery.Response fails { artery.BindingError }
+
+    @artery.post("/rooms/{name}/remind")
+    fn remind(name: str, @artery.from(form) text: str, @artery.from(form) seconds: u64) -> artery.Response fails { artery.BindingError }
+
+    /// A WebSocket to the room: it sends each new message as a line, and posts what it's sent.
+    @artery.get("/rooms/{name}/live")
+    fn live(name: str) -> artery.Response
+
+    /// The room as JSON: `/api/rooms/lobby?last=5`.
+    @artery.get("/api/rooms/{name}")
+    fn api(name: str, @artery.from(query) last: Option<u64>) -> artery.Response fails { artery.BindingError }
+}
+
+pub layer chat.App.Live: chat.App needs { chat.Room } {
+    fn home() -> artery.Response {
+        page("Chat", artery.render(HomePage { unused: "" }))
+    }
+
+    fn find(name: str) -> artery.Response {
+        artery.Response.redirect("/rooms/${artery.url_encode(name)}")
+    }
+
+    fn room(name: str) -> artery.Response fails { artery.BindingError } {
+        let s: chat.Summary = chat.Room.visit(chat.Room.named(name), 50)?
+        page(name, artery.render(RoomPage {
+            name: name.clone(), visits: s.visits, messages: s.messages,
+            has_reminder: s.reminder.len() > 0, reminder: s.reminder,
+        }))
+    }
+
+    fn post(name: str, who: str, text: str) -> artery.Response fails { artery.BindingError } {
+        let by: str = if who.trim().len() == 0 { "someone" } else { who.trim() }
+        let _ = chat.Room.post(chat.Room.named(name), by, text)?
+        artery.Response.redirect("/rooms/${artery.url_encode(name)}")
+    }
+
+    fn remind(name: str, text: str, seconds: u64) -> artery.Response fails { artery.BindingError } {
+        chat.Room.remind(chat.Room.named(name), text, seconds)?
+        artery.Response.redirect("/rooms/${artery.url_encode(name)}")
+    }
+
+    fn live(name: str) -> artery.Response {
+        artery.websocket(chat.Room.named(name))
+    }
+
+    fn api(name: str, last: Option<u64>) -> artery.Response fails { artery.BindingError } {
+        let s: chat.Summary = chat.Room.visit(chat.Room.named(name), last ?? 20)?
+        artery.Response.json(200, artery.object_arg<chat.Summary>(s))
+    }
+}
+
+priv fn page(title: str, move content: artery.SafeHtml) -> artery.Response {
+    artery.Response.html(200, artery.render(Layout { title: title.clone(), content }))
+}

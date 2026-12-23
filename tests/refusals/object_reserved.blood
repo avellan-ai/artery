@@ -1,0 +1,7 @@
+/// expect: `Room.named` would collide with the derived `Room.named`
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn named(room: artery.Durable, name: str) fails { artery.BindingError };
+}

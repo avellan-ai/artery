@@ -3,7 +3,7 @@
 Cloudflare Workers in [Blood](https://blood-lang.org/). An app is a Blood service whose
 operations are routes (parameters from the path, query, form, headers, cookies or a JSON
 body), a layer that implements them, and HTML templates checked when the
-program compiles. KV, D1, R2, outgoing fetch and variables are services too, with in-memory
+program compiles. KV, D1, R2, Durable Objects, outgoing fetch and variables are services too, with in-memory
 layers so the whole app is tested natively.
 
 ```blood
@@ -55,6 +55,20 @@ npx artery dev       # cf dev on local workerd; rebuilds when app/ changes
 npx artery deploy    # build, then cf deploy
 ```
 
+Durable Objects are services too: each operation takes the object it runs on first, the Worker
+calls them through a typed stub, and inside the object `artery.Storage` (key-value, SQL, alarms)
+and `artery.Sockets` (hibernatable WebSockets) reach its own state. See `examples/chat`.
+
+```blood
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service chat.Room {
+    fn post(room: artery.Durable, who: str, text: str) -> u64 fails { artery.BindingError };
+    fn alarm(room: artery.Durable) fails { artery.BindingError };
+}
+
+// In a route: chat.Room.post(chat.Room.named("lobby"), "ada", "hi")?
+```
+
 Bindings go in the app's `cloudflare.config.ts`; each is a service in `app/` named after it
 (`@derive(artery.Kv) @artery.binding("KV") pub service Counts { .. }`), and `artery build` checks
 the two agree.
@@ -68,5 +82,6 @@ sh tests/refusals/check.sh       # templates and routes that must not compile
 ```
 
 `artery/` is the framework, `artery_host/` the Worker side, `js/shim.mjs` the JS host, `bin/` the
-CLI, `template/` what `artery new` writes, `examples/` a notes app and the Cloudflare bench.
+CLI, `template/` what `artery new` writes, `examples/` a notes app, chat rooms on Durable
+Objects, and the Cloudflare bench.
 [DESIGN.md](DESIGN.md) has the details, measurements and open problems.

@@ -1,0 +1,7 @@
+/// expect: `Room.join`'s first parameter is the object it runs on
+namespace artery.refusals
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.refusals.Room {
+    fn join(name: str) -> u64 fails { artery.BindingError };
+}

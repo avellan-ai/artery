@@ -1,0 +1,70 @@
+namespace chat
+
+priv fn form(path: str, body: str) -> artery.Request {
+    let r = artery.Request { method: "POST", url: "http://localhost$path", body: std.bytes.of_str(body) }
+    r.headers.set("content-type", "application/x-www-form-urlencoded")
+    r
+}
+
+test "a room counts visits and shows what its SQL answers" {
+    provide { artery.Testing, chat.Room.Live, chat.App.Live } {
+        artery.StorageControl.answer_sql(
+            "SELECT id, who, text FROM (SELECT id, who, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id",
+            [artery.Row.of(["id", "who", "text"], [artery.Value.Int { value: 1 }, artery.Value.Text { value: "ada" }, artery.Value.Text { value: "hi <all>" }])],
+        )
+        let page = chat.App.handle(artery.Request.of("GET", "/rooms/lobby")).text_body()
+        assert page.contains("Visit number 1.") && page.contains("<li><b>ada</b>: hi &lt;all&gt;</li>")
+        assert chat.App.handle(artery.Request.of("GET", "/rooms/lobby")).text_body().contains("Visit number 2.")
+        assert chat.App.handle(artery.Request.of("GET", "/rooms/attic")).text_body().contains("Visit number 1.")
+        let api = chat.App.handle(artery.Request.of("GET", "/api/rooms/lobby?last=5")).text_body()
+        assert api == "{\"visits\":3,\"messages\":[{\"id\":1,\"who\":\"ada\",\"text\":\"hi <all>\"}],\"reminder\":\"\"}"
+    }
+}
+
+test "posting runs an INSERT in the room" {
+    provide { artery.Testing, chat.Room.Live, chat.App.Live } {
+        let res = chat.App.handle(form("/rooms/lobby", "who=ada&text=hello"))
+        assert res.status == 303 && res.headers.get("location") == .Some("/rooms/lobby")
+        assert artery.StorageControl.sql_log().contains("INSERT INTO messages (who, text) VALUES (?, ?) [\"ada\", \"hello\"]")
+        assert chat.App.handle(form("/rooms/lobby", "who=ada")).status == 400
+    }
+}
+
+test "a reminder sets the alarm, and the alarm posts it" {
+    provide { artery.Testing, chat.Room.Live, chat.App.Live } {
+        let lobby = chat.Room.named("lobby")
+        assert chat.App.handle(form("/rooms/lobby/remind", "text=stand+up&seconds=30")).status == 303
+        assert artery.StorageControl.alarm_of(lobby) == .Some(30000)
+        assert chat.App.handle(artery.Request.of("GET", "/rooms/lobby")).text_body().contains("A reminder is set: <em>stand up</em>.")
+        chat.Room.alarm(lobby)?
+        assert artery.StorageControl.sql_log().contains("INSERT INTO messages (who, text) VALUES (?, ?) [\"reminder\", \"stand up\"]")
+        assert !chat.App.handle(artery.Request.of("GET", "/rooms/lobby")).text_body().contains("A reminder is set")
+    }
+}
+
+test "the room's calls round-trip as JSON, as on the Worker" {
+    provide { artery.Testing, chat.Room.Live } {
+        let out = chat.Room.dispatch(chat.Room.named("lobby"), "visit", "3")?
+        assert out == "{\"visits\":1,\"messages\":[],\"reminder\":\"\"}"
+    }
+}
+
+test "sockets get a welcome and each new message" {
+    provide { artery.Testing, chat.Room.Live, chat.App.Live } {
+        let lobby = chat.Room.named("lobby")
+        let res = chat.App.handle(artery.Request.of("GET", "/rooms/lobby/live"))
+        assert res.headers.get("x-artery-ws-binding") == .Some("ROOMS")
+        let a = artery.SocketsControl.open(lobby)
+        chat.Room.on_connect(lobby, a)?
+        let b = artery.SocketsControl.open(lobby)
+        chat.Room.on_connect(lobby, b)?
+        assert artery.SocketsControl.sent(b) == ["welcome: 2 here"]
+        chat.Room.on_message(lobby, a, "hi there")?
+        assert artery.SocketsControl.sent(b) == ["welcome: 2 here", "live: hi there"]
+        assert chat.App.handle(form("/rooms/lobby", "who=ada&text=hello")).status == 303
+        assert artery.SocketsControl.sent(a) == ["welcome: 1 here", "live: hi there", "ada: hello"]
+        lobby.close(a, 1000, "bye")?
+        chat.Room.on_close(lobby, a, 1000, "bye")?
+        assert !artery.SocketsControl.is_open(a) && artery.SocketsControl.sent(b).contains("left (1000)")
+    }
+}

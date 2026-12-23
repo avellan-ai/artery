@@ -1,0 +1,123 @@
+namespace artery
+
+@derive(std.Json, Eq)
+pub struct artery.ObMsg {
+    pub who: str
+    pub text: str
+}
+
+@derive(artery.DurableObject) @artery.binding("ROOMS")
+pub service artery.ObRoom {
+    fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError };
+    fn say(room: artery.Durable, msg: artery.ObMsg) fails { artery.BindingError };
+    fn history(room: artery.Durable, last: Option<u64>) -> Vec<artery.ObMsg> fails { artery.BindingError };
+    fn alarm(room: artery.Durable) fails { artery.BindingError };
+}
+
+pub layer artery.ObRoom.Live: artery.ObRoom needs { artery.Storage } {
+    fn join(room: artery.Durable, name: str) -> u64 fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(room.get("members")? ?? "0") ?? 0) + 1
+        room.put("members", "$n")?
+        room.put("member:$name", "1")?
+        if room.alarm_at()? is .None { room.set_alarm_in(60000)? }
+        n
+    }
+    fn say(room: artery.Durable, msg: artery.ObMsg) fails { artery.BindingError } {
+        let n: u64 = (std.num.parse_u64(room.get("said")? ?? "0") ?? 0) + 1
+        room.put("said", "$n")?
+        let k: str = if n < 10 { "msg:00$n" } else if n < 100 { "msg:0$n" } else { "msg:$n" }
+        room.put(k, artery.object_arg<artery.ObMsg>(msg))?
+    }
+    fn history(room: artery.Durable, last: Option<u64>) -> Vec<artery.ObMsg> fails { artery.BindingError } {
+        let out: Vec<artery.ObMsg> = []
+        for e in room.list(prefix: "msg:")? {
+            out.push(artery.object_result<artery.ObMsg>(e.value, "ROOMS")?)
+        }
+        let keep: u64 = last ?? out.len()
+        if keep >= out.len() { return out }
+        out.slice(out.len() - keep, out.len())
+    }
+    fn alarm(room: artery.Durable) fails { artery.BindingError } {
+        let _ = room.delete("members")?
+    }
+}
+
+@derive(artery.Routes)
+pub service artery.ObApp {
+    @artery.post("/rooms/{name}/join")
+    fn join(name: str, @artery.from(form) who: str) -> str fails { artery.BindingError }
+}
+
+pub layer artery.ObApp.Live: artery.ObApp needs { artery.ObRoom } {
+    fn join(name: str, who: str) -> str fails { artery.BindingError } {
+        let n: u64 = artery.ObRoom.join(artery.ObRoom.named(name), who)?
+        "$who is member $n of $name\n"
+    }
+}
+
+test "a Durable Object's layer runs against in-memory storage, one store per object" {
+    provide { artery.Testing, artery.ObRoom.Live } {
+        let lobby = artery.ObRoom.named("lobby")
+        assert lobby == artery.Durable { binding: "ROOMS", name: "lobby" }
+        assert artery.ObRoom.join(lobby, "ada")? == 1
+        assert artery.ObRoom.join(lobby, "bo")? == 2
+        assert artery.ObRoom.join(artery.ObRoom.named("attic"), "cy")? == 1
+        artery.ObRoom.say(lobby, artery.ObMsg { who: "ada", text: "hi\nthere" })?
+        artery.ObRoom.say(lobby, artery.ObMsg { who: "bo", text: "yo" })?
+        assert artery.ObRoom.history(lobby, .None)?.len() == 2
+        assert artery.ObRoom.history(lobby, .Some(1))? == [artery.ObMsg { who: "bo", text: "yo" }]
+        assert artery.ObRoom.history(artery.ObRoom.named("attic"), .None)?.len() == 0
+        assert artery.StorageControl.alarm_of(lobby) == .Some(60000)
+        artery.ObRoom.alarm(lobby)?
+        assert artery.ObRoom.join(lobby, "di")? == 1
+    }
+}
+
+test "dispatch decodes arguments and encodes results, as the object's entry does" {
+    provide { artery.Testing, artery.ObRoom.Live } {
+        let lobby = artery.ObRoom.named("lobby")
+        assert artery.ObRoom.dispatch(lobby, "join", "\"ada\"")? == "1"
+        assert artery.ObRoom.dispatch(lobby, "say", "{\"who\":\"ada\",\"text\":\"a\\nb\"}")? == ""
+        assert artery.ObRoom.dispatch(lobby, "history", "null")? == "[{\"who\":\"ada\",\"text\":\"a\\nb\"}]"
+        assert artery.ObRoom.dispatch(lobby, "alarm", "")? == ""
+        let bad: str = try { artery.ObRoom.dispatch(lobby, "join", "42")? } catch { artery.BindingError { reason, .. } => reason }
+        assert bad.starts_with("argument 1 didn't decode")
+        let none: str = try { artery.ObRoom.dispatch(lobby, "leave", "")? } catch { artery.BindingError { reason, .. } => reason }
+        assert none == "no operation `leave`"
+    }
+}
+
+test "a route calls the object it names" {
+    provide { artery.Testing, artery.ObRoom.Live, artery.ObApp.Live } {
+        let r = artery.Request { method: "POST", url: "http://localhost/rooms/lobby/join", body: b"who=ada" }
+        assert artery.ObApp.handle(r).text_body() == "ada is member 1 of lobby\n"
+        assert artery.ObApp.handle(r).text_body() == "ada is member 2 of lobby\n"
+    }
+}
+
+priv struct ObHostLog {
+    calls: Vec<str>
+}
+
+/// A host that answers every call with the JSON text for 7, logging what was sent.
+pub layer artery.ObjectHost.Seven: artery.ObjectHost {
+    let log: std.sync.Shared<std.sync.Mutex<ObHostLog>> = std.sync.Shared.new_mutex<ObHostLog>(ObHostLog { calls: [] })
+    fn call(obj: artery.Durable, op: str, args: str) -> str fails { artery.BindingError } {
+        if op == "say" { return "" }
+        if obj.name == "bad" { return "\"seven\"" }
+        "7"
+    }
+}
+
+test "the stub sends a call as JSON and decodes the answer" {
+    provide { artery.ObjectHost.Seven, artery.ObRoom.Stub } {
+        assert artery.ObRoom.join(artery.ObRoom.named("lobby"), "ada")? == 7
+        artery.ObRoom.say(artery.ObRoom.id("ab12"), artery.ObMsg { who: "a", text: "b" })?
+        let wrong: str = try { let _ = artery.ObRoom.join(artery.Durable { binding: "OTHER", name: "x" }, "ada")?; "" } catch { artery.BindingError { reason, .. } => reason }
+        assert wrong == "that object is one of OTHER's, not ROOMS's"
+        let undecodable: bool = try { let _ = artery.ObRoom.join(artery.ObRoom.named("bad"), "ada")?; false } catch { artery.BindingError { .. } => true }
+        assert undecodable
+        let alarm: bool = try { artery.ObRoom.alarm(artery.ObRoom.named("lobby"))?; false } catch { artery.BindingError { .. } => true }
+        assert alarm
+    }
+}

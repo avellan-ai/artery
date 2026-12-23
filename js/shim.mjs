@@ -47,6 +47,24 @@ function writeRequest(exports, method, url, headers, body) {
   return [p, size, at];
 }
 
+// Strings, each u32 length + UTF-8, written into the instance's memory (a Durable Object call:
+// binding, name, id, op, args). Answers [pointer, allocated size, used size].
+function writeStrings(exports, parts) {
+  let size = 0;
+  for (const s of parts) size += 4 + 3 * s.length;
+  const p = exports.blood_alloc(size || 4, 16) >>> 0;
+  if (!p) throw new Error("blood_alloc failed");
+  const bytes = new Uint8Array(exports.memory.buffer, p, size || 4);
+  const view = new DataView(exports.memory.buffer, p, size || 4);
+  let at = 0;
+  for (const s of parts) {
+    const n = s.length ? enc.encodeInto(s, bytes.subarray(at + 4)).written : 0;
+    view.setUint32(at, n, true);
+    at += 4 + n;
+  }
+  return [p, size || 4, at];
+}
+
 // A growing little-endian byte writer for what imports hand back to the module: one buffer
 // instead of a small array per field.
 class Out {
@@ -187,7 +205,7 @@ export function blood(module, options = {}) {
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, pending: null, out: null, warming: false, sync: false, io: 0, given: "" };
+    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, given: "", object: null, reply: null };
     let inst;
     // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
     // anything, so the request can be run again under JSPI without having started any I/O.
@@ -338,7 +356,7 @@ export function blood(module, options = {}) {
         const buf = inst.exports.memory.buffer;
         const lines = hn ? dec.decode(new Uint8Array(buf, hp >>> 0, hn >>> 0)) : "";
         const headers = [];
-        let r2 = false;
+        let r2 = false, ws = false;
         let at = 0;
         while (at < lines.length) {
           let end = lines.indexOf("\n", at);
@@ -347,21 +365,154 @@ export function blood(module, options = {}) {
           if (i > at && i < end) {
             const name = lines.slice(at, i);
             if (name.length === 18 && name.toLowerCase() === "x-artery-r2-bucket") r2 = true;
+            else if (name.length === 19 && name.toLowerCase() === "x-artery-ws-binding") ws = true;
             headers.push([name, lines.slice(i + 2, end)]);
           }
           at = end + 1;
         }
         const n = bn >>> 0;
-        ctx.out = { status, headers, r2, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
+        ctx.out = { status, headers, r2, ws, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
       },
       artery_log: (level, p, n) => { if (!ctx.warming) (level ? console.error : console.log)(text(p, n)); },
       artery_give: (p, n) => { ctx.given = text(p, n); },
+      // A call to a Durable Object, through its binding (or ctx.exports): RPC to the class's
+      // artery() method, which answers [ok, JSON text or reason].
+      artery_do_call: io(async (bp, bn, np, nn, ip, in_, op, on, ap, an) => {
+        const binding = text(bp, bn), name = text(np, nn), id = text(ip, in_);
+        const ns = namespace(ctx.env, ctx.object?.state?.exports ?? ctx.exec?.exports, binding);
+        if (!ns) { hold(`no Durable Object namespace bound as ${binding}`); return -2; }
+        try {
+          const stub = id ? ns.get(ns.idFromString(id)) : ns.get(ns.idFromName(name));
+          const [ok, out] = await stub.artery(text(op, on), text(ap, an), name);
+          if (!ok) { hold(out); return -2; }
+          return hold(out);
+        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      }),
+      // The object's own storage: SQLite-backed, so ctx.storage.kv and ctx.storage.sql are
+      // synchronous and these need no JSPI.
+      artery_st_get: (wp, wn, kp, kn) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try {
+          const v = st.kv.get(text(kp, kn));
+          return v === undefined || v === null ? -1 : hold(typeof v === "string" ? v : JSON.stringify(v));
+        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_st_put: (wp, wn, kp, kn, vp, vn) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try { st.kv.put(text(kp, kn), text(vp, vn)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_st_delete: (wp, wn, kp, kn) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try { return st.kv.delete(text(kp, kn)) ? 1 : 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      // count, then key and value each.
+      artery_st_list: (wp, wn, pp, pn, sp, sn, limit) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try {
+          const opts = {};
+          const prefix = text(pp, pn), start = text(sp, sn);
+          if (prefix) opts.prefix = prefix;
+          if (start) opts.start = start;
+          if (limit >>> 0) opts.limit = limit >>> 0;
+          const items = [...st.kv.list(opts)];
+          const o = new Out().u32(items.length);
+          for (const [k, v] of items) o.str(k).str(typeof v === "string" ? v : JSON.stringify(v));
+          return hold(o.done());
+        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_st_sql: (wp, wn, qp, qn, pp, pn, rows) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try {
+          const cur = st.sql.exec(text(qp, qn), ...decodeValues(view(pp, pn)));
+          if (rows) return hold(encodeRows(cur.columnNames, [...cur.raw()]));
+          [...cur.raw()];
+          const last = st.sql.exec("SELECT last_insert_rowid()").raw().next().value?.[0] ?? 0;
+          return hold(encodeRun(cur.rowsWritten ?? 0, last));
+        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_st_alarm_set: io(async (wp, wn, ms, relative) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try { await st.setAlarm(Number(ms) + (relative ? Date.now() : 0)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      }),
+      artery_st_alarm_get: io(async (wp, wn) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try { const t = await st.getAlarm(); return t === null || t === undefined ? -1 : hold(String(Math.trunc(t))); } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      }),
+      artery_st_alarm_delete: io(async (wp, wn) => {
+        const st = storage(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try { await st.deleteAlarm(); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      }),
+      // The object's hibernatable WebSockets, found by the tag each was accepted with.
+      artery_ws_send: (wp, wn, sp, sn, tp, tn) => {
+        const st = self(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        const ws = st.getWebSockets(text(sp, sn))[0];
+        if (!ws) { hold(`socket ${text(sp, sn)} isn't open on this object`); return -2; }
+        try { ws.send(text(tp, tn)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_ws_list: (wp, wn) => {
+        const st = self(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        try {
+          const ids = [];
+          for (const ws of st.getWebSockets()) {
+            if (ws.readyState !== 1) continue;
+            const a = ws.deserializeAttachment();
+            if (a?.sid) ids.push(a.sid);
+          }
+          return ids.length ? hold(ids.join("\n")) : 0;
+        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_ws_close: (wp, wn, sp, sn, code, rp, rn) => {
+        const st = self(ctx, text(wp, wn));
+        if (typeof st === "string") { hold(st); return -2; }
+        const ws = st.getWebSockets(text(sp, sn))[0];
+        if (!ws) return 0;
+        try { ws.close(code >>> 0 || 1000, text(rp, rn)); return 0; } catch (e) { hold(String(e?.message ?? e)); return -2; }
+      },
+      artery_object_reply: (ok, p, n) => { ctx.reply = [ok === 1, text(p, n)]; },
     }};
     inst = new WebAssembly.Instance(module, imports);
     inst.exports.__wasm_call_ctors?.();
     const ex = inst.exports;
     if (needs === null) needs = readNeeds(ex, ctx);
-    return { inst, ctx, handle: WebAssembly.promising(ex.artery_handle), sync: ex.artery_handle, route: ex.artery_route ?? null };
+    return {
+      inst, ctx, handle: WebAssembly.promising(ex.artery_handle), sync: ex.artery_handle, route: ex.artery_route ?? null,
+      object: ex.artery_object ? WebAssembly.promising(ex.artery_object) : null,
+    };
+  }
+
+  // A Durable Object namespace by binding name: env.NAME, else ctx.exports.<Class> (a Worker's
+  // own classes need no binding).
+  const classes = options.objects ?? {};
+  function namespace(env, ex, binding) {
+    const ns = env?.[binding];
+    if (ns && typeof ns.idFromName === "function") return ns;
+    const cls = classes[binding];
+    const alt = cls ? ex?.[cls] : null;
+    return alt && typeof alt.idFromName === "function" ? alt : null;
+  }
+
+  // The running object's state, if `who` ("binding\nname\nid") is that object; else why not.
+  function self(ctx, who) {
+    const o = ctx.object;
+    if (!o) return "a Durable Object's storage and sockets are only reachable inside it (in its class's layer)";
+    const [binding, name, id] = who.split("\n");
+    const same = binding === o.binding && (id ? id === o.id : name === o.name || (!name && !id));
+    if (!same) return `this is ${o.binding}/${o.name || o.id}; it can't reach ${binding}/${name || id}'s storage or sockets`;
+    return o.state;
+  }
+  function storage(ctx, who) {
+    const st = self(ctx, who);
+    return typeof st === "string" ? st : st.storage;
   }
 
   // What each route reads beyond method and URL when it doesn't take the whole request, from
@@ -450,6 +601,7 @@ export function blood(module, options = {}) {
     const runs = route > 0 ? seen.get(route) ?? 0 : 0;
     const sync = !forceJspi && route >= 0 && (route === 0 || runs >= SYNC_AFTER);
     ctx.env = env;
+    ctx.exec = state.exec ?? null;
     ctx.out = null;
     ctx.pending = null;
     ctx.io = 0;
@@ -478,12 +630,37 @@ export function blood(module, options = {}) {
     if (ok && reuse && pool.length < POOL_MAX && ex.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
     if (!ok) return new Response("Internal Server Error\n", { status: 500 });
     if (out.r2) return serveR2(request, out, env);
+    if (out.ws) return connect(request, out, env, state.exec);
     const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
     return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
   }
 
-  async function fetch(request, env) {
-    const state = { body: null };
+  // A route answered artery.websocket(room): hand the upgrade request to that object, whose
+  // class's fetch() accepts the socket.
+  async function connect(request, out, env, exec) {
+    let binding = "", name = "", id = "";
+    for (const [k, v] of out.headers) {
+      const n = k.toLowerCase();
+      if (n === "x-artery-ws-binding") binding = v;
+      else if (n === "x-artery-ws-name") name = decodeURIComponent(v);
+      else if (n === "x-artery-ws-id") id = v;
+    }
+    if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+      return new Response("Upgrade Required: this is a WebSocket endpoint\n", { status: 426, headers: { upgrade: "websocket" } });
+    }
+    const ns = namespace(env, exec?.exports, binding);
+    if (!ns) {
+      console.error(`artery: no Durable Object namespace bound as ${binding}`);
+      return new Response("Internal Server Error\n", { status: 500 });
+    }
+    const stub = id ? ns.get(ns.idFromString(id)) : ns.get(ns.idFromName(name));
+    const headers = new Headers(request.headers);
+    headers.set("x-artery-name", encodeURIComponent(name));
+    return stub.fetch(new Request(request.url, { method: request.method, headers }));
+  }
+
+  async function fetch(request, env, exec) {
+    const state = { body: null, exec };
     const res = await serve(pool.pop() ?? instantiate(), request, env, state, false);
     return res === RETRY ? serve(pool.pop() ?? instantiate(), request, env, state, true) : res;
   }
@@ -516,7 +693,106 @@ export function blood(module, options = {}) {
       pool.push(it);
     } catch {}
   }
+  // A call to a Durable Object, inside it: runs the module's artery_object on a pooled
+  // instance, always under JSPI (its storage is synchronous, but alarms and calls out wait).
+  // Answers [ok, JSON text or reason].
+  async function object(state, env, binding, name, op, args) {
+    const it = pool.pop() ?? instantiate();
+    const ex = it.inst.exports;
+    const ctx = it.ctx;
+    if (!it.object) return [false, "this module has no Durable Object entry (artery_object)"];
+    const id = state.id.toString();
+    ctx.env = env;
+    ctx.exec = null;
+    ctx.object = { state, binding, name, id };
+    ctx.reply = null;
+    ctx.pending = null;
+    let ok = false, p = 0, size = 0;
+    try {
+      let used;
+      [p, size, used] = writeStrings(ex, [binding, name, id, op, args]);
+      await it.object(p, used);
+      ex.blood_free(p, size);
+      ok = ctx.reply !== null;
+    } catch (e) {
+      console.error(`artery: ${binding} ${op} trapped:`, e?.message ?? e, trapMessage(it.inst));
+    }
+    const reply = ctx.reply;
+    ctx.env = null;
+    ctx.object = null;
+    ctx.reply = null;
+    if (ok && reuse && pool.length < POOL_MAX && ex.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
+    return ok ? reply : [false, `${binding}.${op} trapped`];
+  }
+
+  // The class a Worker exports for a Durable Object: `class Room extends handle.objectClass(DurableObject, "ROOMS")`.
+  // Its RPC method artery(op, args, name) runs the call; alarm() runs the `alarm` operation
+  // (a failure throws, so Cloudflare retries it). The object's name, when it was made by
+  // name, comes with each call; for alarms it is ctx.id.name where the runtime has it, else
+  // what the first call said, kept in a table of its own (artery_meta), out of the way of the
+  // object's key-value storage.
+  function remembered(st) {
+    try { return st.sql.exec("SELECT v FROM artery_meta WHERE k = 'name'").raw().next().value?.[0]; } catch { return undefined; }
+  }
+  function objectClass(Base, binding) {
+    return class extends Base {
+      async artery(op, args, name) {
+        let known = this.ctx.id.name ?? this.arteryName;
+        if (name && !known) {
+          this.arteryName = known = name;
+          try {
+            const st = this.ctx.storage;
+            st.sql.exec("CREATE TABLE IF NOT EXISTS artery_meta (k TEXT PRIMARY KEY, v TEXT)");
+            st.sql.exec("INSERT OR IGNORE INTO artery_meta (k, v) VALUES ('name', ?)", name);
+          } catch {}
+        }
+        return object(this.ctx, this.env, binding, name || known || "", op, args);
+      }
+      async alarm() {
+        const name = this.ctx.id.name ?? this.arteryName ?? remembered(this.ctx.storage) ?? "";
+        const [ok, out] = await object(this.ctx, this.env, binding, name, "alarm", "");
+        if (!ok) throw new Error(`${binding} alarm: ${out}`);
+      }
+      // WebSockets, with Cloudflare's hibernation API: the runtime holds the sockets, so the
+      // object can be evicted between messages. Each is tagged with an id (its artery.Socket)
+      // and carries the object's name in its attachment. The on_connect/on_message/on_close
+      // operations run when the class declares them.
+      async fetch(request) {
+        if ((request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") {
+          return new Response("Upgrade Required\n", { status: 426 });
+        }
+        const name = decodeURIComponent(request.headers.get("x-artery-name") ?? "") || (this.ctx.id.name ?? "");
+        const [client, server] = Object.values(new WebSocketPair());
+        const sid = crypto.randomUUID();
+        this.ctx.acceptWebSocket(server, [sid]);
+        server.serializeAttachment({ sid, name });
+        await this.socketEvent(name, "on_connect", [{ id: sid }]);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      async webSocketMessage(ws, message) {
+        const a = ws.deserializeAttachment() ?? {};
+        const text = typeof message === "string" ? message : dec.decode(message);
+        await this.socketEvent(a.name ?? "", "on_message", [{ id: a.sid }, text]);
+      }
+      async webSocketClose(ws, code, reason) {
+        const a = ws.deserializeAttachment() ?? {};
+        await this.socketEvent(a.name ?? "", "on_close", [{ id: a.sid }, code ?? 1005, reason ?? ""]);
+        try { ws.close(code, reason); } catch {}
+      }
+      async webSocketError(ws) {
+        const a = ws.deserializeAttachment() ?? {};
+        await this.socketEvent(a.name ?? "", "on_close", [{ id: a.sid }, 1006, "error"]);
+      }
+      async socketEvent(name, op, args) {
+        const [ok, out] = await object(this.ctx, this.env, binding, name, op, args.map((x) => JSON.stringify(x)).join("\n"));
+        if (!ok && out !== `no operation \`${op}\``) console.error(`artery: ${binding} ${op}: ${out}`);
+      }
+    };
+  }
+
   warmUp(options.warm ?? WARM_TIMES);
+  fetch.object = object;
+  fetch.objectClass = objectClass;
   fetch.stats = () => ({ pooled: pool.length, memory: pool.map((it) => it.inst.exports.memory.buffer.byteLength) });
   return fetch;
 }

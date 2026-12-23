@@ -1,0 +1,6 @@
+/// expect: no method `.write` on `artery.Events`
+namespace artery.refusals
+
+pub fn artery.refusals.bare() -> artery.Response needs { artery.Streams } fails { artery.BindingError } {
+    artery.events(.{}) { out => out.write("half an event")? }?
+}

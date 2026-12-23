@@ -22,6 +22,14 @@ pub extern service artery.host.Sys {
     fn r2_delete(binding: [u8], key: [u8]) -> i32 = "artery_r2_delete";
     fn r2_list(binding: [u8], prefix: [u8], cursor: [u8], delimiter: [u8], limit: u32) -> i32 = "artery_r2_list";
     fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
+    /// A Response whose body stays in JavaScript, by its number (`artery.BodySource`).
+    fn respond_open(source: u32, status: u32, headers: [u8]) = "artery_respond_open";
+    /// The answer to the request, sent piece by piece (JSPI: open so that a run without JSPI is
+    /// run again before anything has gone out, write until the visitor asks for the piece).
+    fn stream_open(status: u32, headers: [u8], beat_ms: u32) -> i32 = "artery_stream_open";
+    fn stream_write(stream: u32, piece: [u8]) -> i32 = "artery_stream_write";
+    fn stream_pause(stream: u32, ms: u32) -> i32 = "artery_stream_pause";
+    fn stream_end(stream: u32) -> i32 = "artery_stream_end";
     fn log(level: u32, line: [u8]) = "artery_log";
     /// The Worker's own request, which stays in JavaScript: header `name` of request `handle`
     /// (-1 when it has none, or `handle` isn't the request being served), and every header as
@@ -143,6 +151,28 @@ pub layer artery.RequestData.Live: artery.RequestData needs { artery.host.Sys } 
             if i > 0 && i < line.len() { h.add(line[0..i].clone(), line[i + 2..].clone()) }
         }
         h
+    }
+}
+
+/// The answer goes straight from the shim to the visitor, so `end` has no pieces to give back.
+pub layer artery.Streams.Live: artery.Streams needs { artery.host.Sys } {
+    fn open(status: u16, headers: artery.Headers, beat_ms: u64) -> u64 fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.stream_open(status.to_u32(), artery.encode_headers(headers), small(beat_ms))
+        if n < 0 { fail failed("stream", n) }
+        n.to_u64()
+    }
+    fn write(stream: u64, piece: [u8]) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.stream_write(small(stream), piece)
+        if n < 0 { fail failed("stream", n) }
+    }
+    fn pause(stream: u64, ms: u64) fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.stream_pause(small(stream), small(ms))
+        if n < 0 { fail failed("stream", n) }
+    }
+    fn end(stream: u64) -> Vec<u8> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.stream_end(small(stream))
+        if n < 0 { fail failed("stream", n) }
+        []
     }
 }
 
@@ -318,7 +348,7 @@ pub fn artery.host.object_fail(e: artery.BindingError) needs { artery.host.Sys }
 /// The Worker's host layers, for the module's entry. The app's own binding services' `.Live`
 /// layers sit beside it: `provide { artery.host.Worker, my.Notes.Live, my.App.Live }` (the
 /// generated entry writes this).
-pub bundle artery.host.Worker = { artery.host.Sys, artery.RequestData.Live, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
+pub bundle artery.host.Worker = { artery.host.Sys, artery.RequestData.Live, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Streams.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
 
 /// The request the shim passed to the export: method, URL, the body when the route reads it,
 /// and the handle `req.header` looks headers up by.
@@ -329,6 +359,10 @@ pub fn artery.host.request(bytes: [u8]) -> artery.Request {
 /// Hands `res` to the shim, which turns it into the Worker's `Response`.
 pub fn artery.host.respond(res: artery.Response) needs { artery.host.Sys } {
     if res.log.len() > 0 { artery.host.Sys.log(1, res.log) }
+    if res.source.id != 0 {
+        artery.host.Sys.respond_open(small(res.source.id), res.status.to_u32(), artery.encode_headers(res.headers))
+        return
+    }
     artery.host.Sys.respond(res.status.to_u32(), artery.encode_headers(res.headers), res.body.view_of())
 }
 

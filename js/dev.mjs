@@ -12,7 +12,7 @@ const twin = process.argv.includes("--js");
 const entry = `import { blood } from "./shim.mjs";
 import app from "./app.wasm";
 const handle = blood(app, { pool: ${pool} });
-export default { fetch: (request, env) => handle(request, env) };
+export default { fetch: (request, env, ctx) => handle(request, env, ctx) };
 `;
 const mf = new Miniflare({
   host: "127.0.0.1",

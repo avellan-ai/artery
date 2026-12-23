@@ -1,0 +1,6 @@
+/// expect: `out`
+namespace artery.refusals
+
+pub fn artery.refusals.keep(mut kept: Vec<artery.Outgoing>) -> artery.Response needs { artery.Streams } fails { artery.BindingError } {
+    artery.stream(.{}) { out => kept.push_linear(move out) }?
+}

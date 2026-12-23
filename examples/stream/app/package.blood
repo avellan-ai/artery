@@ -1,0 +1,5 @@
+/// artery-stream: answers sent piece by piece.
+Package {
+    name: "stream"
+    deps: [Dep { name: "artery" }]
+}

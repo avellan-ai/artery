@@ -1,0 +1,225 @@
+/// Answers sent piece by piece, while the route is still running:
+///
+///     fn ticks() -> artery.Response fails { artery.BindingError } {
+///         artery.stream(content_type: "text/plain") { out =>
+///             for i in 0..10u64 {
+///                 out.write("tick $i\n")?
+///                 out.pause(200)?
+///             }
+///         }?
+///     }
+///
+/// and server-sent events, one whole event at a time:
+///
+///     artery.events(.{}) { out => out.send(name: "token", data: word)? }?
+///
+/// The visitor gets the status and headers at once and each piece as it is written; `write`
+/// returns when the visitor has asked for the piece, so a slow reader slows the route down
+/// instead of filling memory. When the visitor leaves, `write` and `pause` fail (as every binding
+/// does, with `artery.BindingError`), so `?` ends the route. When the route fails after the first
+/// piece, the visitor's connection breaks off rather than ending as if the answer were whole.
+///
+/// The route's layer names `artery.Streams` in its `needs`. On the Worker that is
+/// `artery.Streams.Live` (artery_host); in tests `artery.Streams.Memory`, which keeps the pieces
+/// and puts them together as the Response's body, so a test reads a streamed route like any other.
+namespace artery
+
+/// How a streamed answer starts: `artery.stream(content_type: "application/x-ndjson") { out => .. }`.
+pub struct artery.StreamHead {
+    pub status: u16 = 200
+    pub content_type: str = "text/plain; charset=utf-8"
+    /// More headers; a content type here wins over `content_type`.
+    pub headers: artery.Headers = artery.Headers.new()
+}
+
+/// How an event stream starts. While the route waits, the host sends the visitor a comment
+/// (which a browser ignores) every `beat_ms`, so that proxies keep the connection and a visitor
+/// who left is noticed; 0 sends none.
+pub struct artery.EventsHead {
+    pub headers: artery.Headers = artery.Headers.new()
+    pub beat_ms: u64 = 15000
+}
+
+/// What `artery.stream` and `artery.events` write through. `open` begins the answer (0 when nobody
+/// reads a body, as for HEAD) and refuses a second one; `end` finishes it, and answers the pieces
+/// put together where they were kept (the test layer; on the Worker they have gone).
+pub service artery.Streams {
+    fn open(status: u16, headers: artery.Headers, beat_ms: u64) -> u64 fails { artery.BindingError };
+    fn write(stream: u64, piece: [u8]) fails { artery.BindingError };
+    fn pause(stream: u64, ms: u64) fails { artery.BindingError };
+    fn end(stream: u64) -> Vec<u8> fails { artery.BindingError };
+}
+
+/// Where an answer's pieces go: what `artery.stream` hands its block. Linear, so the block can't
+/// copy it or keep it.
+pub linear struct artery.Outgoing {
+    priv id: u64
+}
+
+/// Sends `piece` (text or bytes) once the visitor is ready for it.
+pub fn artery.Outgoing.write(out: artery.Outgoing, piece: [u8]) needs { artery.Streams } fails { artery.BindingError } {
+    artery.Streams.write(out.id, piece)?
+}
+
+/// Waits `ms` milliseconds, or fails as soon as the visitor leaves.
+pub fn artery.Outgoing.pause(out: artery.Outgoing, ms: u64) needs { artery.Streams } fails { artery.BindingError } {
+    artery.Streams.pause(out.id, ms)?
+}
+
+/// Where an event stream's events go: what `artery.events` hands its block. It has no `write`, so
+/// only whole events reach the visitor.
+pub linear struct artery.Events {
+    priv id: u64
+}
+
+/// One server-sent event. `name` is the event's type (a browser's `message` when empty), `id` what
+/// a browser sends back as `Last-Event-ID` when it reconnects, `retry_ms` how long it waits first.
+pub struct artery.Event {
+    pub data: str = ""
+    pub name: str = ""
+    pub id: str = ""
+    pub retry_ms: u64 = 0
+}
+
+/// Sends one event: `out.send(data: "hi")?`, `out.send(name: "done", data: "")?`.
+pub fn artery.Events.send(out: artery.Events, event: artery.Event) needs { artery.Streams } fails { artery.BindingError } {
+    artery.Streams.write(out.id, event.encode())?
+}
+
+/// Waits `ms` milliseconds, or fails as soon as the visitor leaves.
+pub fn artery.Events.pause(out: artery.Events, ms: u64) needs { artery.Streams } fails { artery.BindingError } {
+    artery.Streams.pause(out.id, ms)?
+}
+
+/// `e` as the event stream's text. Each line of `data` is a `data:` line of its own; a `name` or
+/// `id` holding a line break is dropped, so neither can add a field.
+pub fn artery.Event.encode(e: artery.Event) -> str {
+    let out: str = ""
+    if e.name.len() > 0 && !breaks(e.name) { out.push("event: ${e.name}\n") }
+    if e.id.len() > 0 && !breaks(e.id) { out.push("id: ${e.id}\n") }
+    if e.retry_ms > 0 { out.push("retry: ${e.retry_ms}\n") }
+    for line in e.data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        out.push("data: ")
+        out.push(line)
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+priv fn breaks(s: str) -> bool {
+    s.contains("\n") || s.contains("\r")
+}
+
+/// Answers piece by piece: `body` runs with the answer already under way.
+pub fn artery.stream(head: artery.StreamHead, body: artery.Outgoing -> () fails E) -> artery.Response needs { artery.Streams } fails { artery.BindingError, E } {
+    let headers: artery.Headers = head.headers.clone()
+    if headers.get("content-type") is .None { headers.set("content-type", head.content_type) }
+    let id: u64 = artery.Streams.open(head.status, headers, 0)?
+    let out: artery.Outgoing = artery.Outgoing { id }
+    defer let_go(move out)
+    if id != 0 { body(out)? }
+    streamed(head.status, headers, id)?
+}
+
+/// Answers with server-sent events (`text/event-stream`), one whole event at a time.
+pub fn artery.events(head: artery.EventsHead, body: artery.Events -> () fails E) -> artery.Response needs { artery.Streams } fails { artery.BindingError, E } {
+    let headers: artery.Headers = head.headers.clone()
+    headers.set("content-type", "text/event-stream; charset=utf-8")
+    if headers.get("cache-control") is .None { headers.set("cache-control", "no-cache") }
+    let id: u64 = artery.Streams.open(200, headers, head.beat_ms)?
+    let out: artery.Events = artery.Events { id }
+    defer let_go_events(move out)
+    if id != 0 { body(out)? }
+    streamed(200, headers, id)?
+}
+
+priv fn let_go(move out: artery.Outgoing) {
+    let artery.Outgoing { id } = move out
+    let _ = id
+}
+
+priv fn let_go_events(move out: artery.Events) {
+    let artery.Events { id } = move out
+    let _ = id
+}
+
+/// The finished answer as the route's Response.
+priv fn streamed(status: u16, headers: artery.Headers, id: u64) -> artery.Response needs { artery.Streams } fails { artery.BindingError } {
+    let body: Vec<u8> = if id == 0 { [] } else { artery.Streams.end(id)? }
+    artery.Response { status, headers: headers.clone(), body: std.bytes.Bytes.from_vec(body), source: artery.BodySource { id } }
+}
+
+/// Lets a test see a streamed answer's pieces, and be the visitor who leaves.
+pub service artery.StreamsControl {
+    /// The pieces of the answer begun last, in order.
+    fn pieces() -> Vec<str>;
+    /// The visitor takes `n` pieces of each answer from now on and leaves.
+    fn leave_after(n: u64);
+}
+
+priv struct StreamsState {
+    pieces: Vec<Vec<u8>>
+    open: u64
+    next: u64
+    stay: Option<u64>
+}
+
+/// Streamed answers in memory, for tests (in `artery.Testing`). `pause` doesn't wait.
+pub layer artery.Streams.Memory: artery.Streams, artery.StreamsControl {
+    let state: std.sync.Shared<std.sync.Mutex<StreamsState>> =
+        std.sync.Shared.new_mutex<StreamsState>(StreamsState { pieces: [], open: 0, next: 0, stay: .None })
+    fn open(status: u16, headers: artery.Headers, beat_ms: u64) -> u64 fails { artery.BindingError } {
+        let _ = status
+        let _ = headers
+        let _ = beat_ms
+        let id: u64 = 0
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st =>
+            st.next += 1
+            st.open = st.next
+            st.pieces = []
+            id = st.next
+        }
+        id
+    }
+    fn write(stream: u64, piece: [u8]) fails { artery.BindingError } {
+        let why: str = ""
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st =>
+            why = no_stream(st, stream)
+            if why.len() == 0 && piece.len() > 0 { st.pieces.push(piece.to_vec()) }
+        }
+        if why.len() > 0 { fail artery.BindingError { binding: "stream", reason: why } }
+    }
+    fn pause(stream: u64, ms: u64) fails { artery.BindingError } {
+        let _ = ms
+        let why: str = ""
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st => why = no_stream(st, stream) }
+        if why.len() > 0 { fail artery.BindingError { binding: "stream", reason: why } }
+    }
+    fn end(stream: u64) -> Vec<u8> fails { artery.BindingError } {
+        let _ = stream
+        let out: Vec<u8> = []
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st =>
+            st.open = 0
+            for p in st.pieces { for b in p { out.push(b) } }
+        }
+        out
+    }
+    fn pieces() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st =>
+            for p in st.pieces { out.push(std.text.from_utf8_lossy(p)) }
+        }
+        out
+    }
+    fn leave_after(n: u64) {
+        std.sync.Shared.with_mutex<StreamsState, ()>(state) { mut st => st.stay = .Some(n) }
+    }
+}
+
+/// Why a write to `stream` fails, or empty: the reasons the Worker gives.
+priv fn no_stream(st: StreamsState, stream: u64) -> str {
+    if st.open != stream { return "this answer has ended" }
+    if st.stay is .Some(n) { if st.pieces.len() >= n { return "the visitor has left" } }
+    ""
+}

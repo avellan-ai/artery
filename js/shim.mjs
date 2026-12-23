@@ -19,6 +19,8 @@ const NEEDS_JSPI = new Error("artery: this request waits on the Worker; running 
 const RETRY = Symbol("retry under JSPI");
 const EMPTY = new Uint8Array(0);
 const NO_HEADERS = [];
+const GONE = "the visitor has left";
+const GONE_MAX = 1000;
 const HANDLE_MAX = 0x7fffffff;
 const WARM_HEADERS = [["accept", "*/*"], ["accept-encoding", "gzip, br"], ["cf-connecting-ip", "192.0.2.1"], ["cf-ray", "0000000000000000"], ["host", "artery.invalid"], ["user-agent", "artery-warm-up"]];
 
@@ -205,12 +207,62 @@ function decodeRequest(b) {
   return { method, url, headers, body: bytes() };
 }
 
+// An answer sent piece by piece (artery.stream). Its body asks for one piece at a time and only
+// when the visitor's side wants it (highWaterMark 0), which is what a write waits for. `left` is
+// called once, when the visitor leaves; whatever the run waits on is woken then.
+class Answer {
+  constructor(id, beat, left) {
+    this.id = id;
+    this.ended = this.gone = this.asked = false;
+    this.late = 0;
+    this.onAsk = this.onGone = null;
+    this.body = new ReadableStream({
+      start: (c) => { this.out = c; },
+      pull: () => { this.asked = true; this.onAsk?.(); },
+      cancel: () => { this.gone = true; clearInterval(this.timer); left(); this.onGone?.(); },
+    }, { highWaterMark: 0 });
+    // A comment while the route is quiet, never ahead of a write that is waiting. workerd only
+    // finds out that a visitor has left when it writes to them.
+    if (beat) this.timer = setInterval(() => { if (this.asked) this.put(enc.encode(":\n\n")); }, beat);
+  }
+  put(bytes) { this.asked = false; this.out.enqueue(bytes); }
+  // Why nothing more can be sent, if so. A route that goes on all the same is stopped.
+  refusal() {
+    if (!this.ended && !this.gone) return "";
+    if (++this.late > GONE_MAX) throw new Error("the route kept writing to an answer that is over");
+    return this.gone ? GONE : "this answer has ended";
+  }
+  async write(bytes) {
+    if (!this.asked && !this.gone) await new Promise((r) => { this.onAsk = this.onGone = r; });
+    this.onAsk = this.onGone = null;
+    if (!this.gone) this.put(bytes);
+  }
+  async pause(ms) {
+    let timer;
+    await new Promise((r) => { timer = setTimeout(r, ms); this.onGone = r; });
+    clearTimeout(timer);
+    this.onGone = null;
+  }
+  end() { this.ended = true; clearInterval(this.timer); this.out.close(); }
+  // The run is over without end(): the visitor sees the connection break, not a whole answer.
+  broken() { this.ended = true; clearInterval(this.timer); this.out.error(new Error("artery: the answer broke off")); }
+}
+
+function headerPairs(lines) {
+  const headers = [];
+  for (const line of lines.split("\n")) {
+    const i = line.indexOf(": ");
+    if (i > 0) headers.push([line.slice(0, i), line.slice(i + 2)]);
+  }
+  return headers;
+}
+
 export function blood(module, options = {}) {
   const pool = [];
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, req: null, reqId: 0, object: null, reply: null };
+    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, req: null, reqId: 0, object: null, reply: null, begin: null, answer: null };
     let inst;
     // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
     // anything, so the request can be run again under JSPI without having started any I/O.
@@ -236,6 +288,14 @@ export function blood(module, options = {}) {
     // The request being served, if `h` is its handle: a Request kept from an earlier request
     // (the instance serves many) finds nothing.
     const current = (h) => (ctx.reqId !== 0 && (h >>> 0) === ctx.reqId ? ctx.req : null);
+    // The answer being streamed, if `id` is its number and it can still be written to.
+    const answering = (id) => {
+      const a = ctx.answer && ctx.answer.id === id >>> 0 ? ctx.answer : null;
+      const why = a ? a.refusal() : "that answer isn't this request's";
+      if (why) hold(why);
+      return why ? null : a;
+    };
+    const stayed = (a) => { if (a.gone) hold(GONE); return a.gone ? -2 : 0; };
     const failR2 = (name, err) => { hold(err ? String(err) : `no R2 bucket bound as ${name}`); return -2; };
     const imports = { env: {
       artery_kv_get: io(async (bp, bn, kp, kn) => {
@@ -381,7 +441,45 @@ export function blood(module, options = {}) {
         const n = bn >>> 0;
         ctx.out = { status, headers, r2, ws, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
       },
-      artery_log: (level, p, n) => { if (!ctx.warming) (level ? console.error : console.log)(text(p, n)); },
+      // The route's answer, begun before the route ends: `begin` hands its Response to the
+      // visitor. 0 when nobody reads a body.
+      artery_stream_open: io((status, hp, hn, beat) => {
+        if (!ctx.begin) { hold("only a route streams an answer"); return -2; }
+        if (ctx.answer) { hold("this request's answer has already begun"); return -2; }
+        if (ctx.req.method === "HEAD") return 0;
+        const answer = new Answer(nextHandle(), beat >>> 0, () => {});
+        try { ctx.begin(new Response(answer.body, { status, headers: headerPairs(text(hp, hn)) })); }
+        catch (e) { clearInterval(answer.timer); hold(String(e?.message ?? e)); return -2; }
+        ctx.answer = answer;
+        return answer.id;
+      }),
+      artery_stream_write: io(async (id, p, n) => {
+        const a = answering(id);
+        if (!a) return -2;
+        if (n >>> 0) await a.write(read(p, n));
+        return stayed(a);
+      }),
+      artery_stream_pause: io(async (id, ms) => {
+        const a = answering(id);
+        if (!a) return -2;
+        await a.pause(ms >>> 0);
+        return stayed(a);
+      }),
+      artery_stream_end: (id) => {
+        const a = answering(id);
+        if (!a) return -2;
+        a.end();
+        return 0;
+      },
+      // The Response of a body that stays here, by its number.
+      artery_respond_open: (id, status, hp, hn) => { ctx.out = { status, headers: headerPairs(text(hp, hn)), open: id >>> 0 }; },
+      // A visitor who left isn't an error.
+      artery_log: (level, p, n) => {
+        if (ctx.warming) return;
+        const line = text(p, n);
+        if (!level) console.log(line);
+        else if (!(ctx.answer?.gone && line.endsWith(GONE))) console.error(line);
+      },
       artery_req_header: (h, np, nn) => {
         const r = current(h);
         if (!r) return -1;
@@ -600,37 +698,55 @@ export function blood(module, options = {}) {
     ctx.sync = sync;
     ctx.req = request;
     ctx.reqId = handle;
-    let ok = false;
-    try {
-      if (sync) it.sync(p, used);
-      else await it.handle(p, used);
-      ex.blood_free(p, size);
-      ok = ctx.out !== null;
-    } catch (e) {
+    // The run is over (`e` is what stopped it, if anything did): give the instance back and
+    // answer, unless the answer went out while the route ran.
+    const finish = (e) => {
+      const out = ctx.out, answer = ctx.answer;
+      const ok = e === null && out !== null;
       ctx.sync = false;
       ctx.env = null;
       ctx.req = null;
       ctx.reqId = 0;
-      // Newer V8s refuse the call themselves (SuspendError) before the import runs.
-      if (sync && (e === NEEDS_JSPI || (WebAssembly.SuspendError && e instanceof WebAssembly.SuspendError))) {
-        seen.set(route, NEVER_SYNC);
-        return RETRY;
+      ctx.out = null;
+      ctx.begin = null;
+      ctx.answer = null;
+      if (e !== null) {
+        // Newer V8s refuse the call themselves (SuspendError) before the import runs.
+        if (sync && (e === NEEDS_JSPI || (WebAssembly.SuspendError && e instanceof WebAssembly.SuspendError))) {
+          seen.set(route, NEVER_SYNC);
+          return RETRY;
+        }
+        console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
       }
-      console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
+      if (ok && !sync && route > 0 && runs !== NEVER_SYNC) seen.set(route, ctx.io ? NEVER_SYNC : runs + 1);
+      if (ok && reuse && pool.length < POOL_MAX && ex.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
+      if (answer) {
+        if (!answer.ended && !answer.gone) answer.broken();
+        else if (ok && !answer.gone && out.open !== answer.id && out.status < 500) console.error(`artery: the route streamed its answer, so the ${out.status} it returned afterwards wasn't sent`);
+        return null;
+      }
+      if (!ok) return new Response("Internal Server Error\n", { status: 500 });
+      if (out.r2) return serveR2(request, out, env);
+      if (out.ws) return connect(request, out, env, state.exec);
+      const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
+      return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
+    };
+    const ran = () => { ex.blood_free(p, size); return finish(null); };
+    const stopped = (e) => finish(e ?? new Error("unknown"));
+    if (sync) {
+      try { it.sync(p, used); } catch (e) { return stopped(e); }
+      return ran();
     }
-    ctx.sync = false;
-    ctx.req = null;
-    ctx.reqId = 0;
-    if (ok && !sync && route > 0 && runs !== NEVER_SYNC) seen.set(route, ctx.io ? NEVER_SYNC : runs + 1);
-    const out = ctx.out;
-    ctx.env = null;
-    ctx.out = null;
-    if (ok && reuse && pool.length < POOL_MAX && ex.memory.buffer.byteLength <= MEMORY_MAX) pool.push(it);
-    if (!ok) return new Response("Internal Server Error\n", { status: 500 });
-    if (out.r2) return serveR2(request, out, env);
-    if (out.ws) return connect(request, out, env, state.exec);
-    const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
-    return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
+    // artery.stream answers while the route is still running: its Response settles this promise,
+    // and the run goes on behind it, kept alive past a visitor who leaves so that it can end.
+    return new Promise((resolve) => {
+      let over = null;
+      ctx.begin = (res) => {
+        state.exec?.waitUntil?.(new Promise((r) => { over = r; }));
+        resolve(res);
+      };
+      it.handle(p, used).then(ran, stopped).then((res) => { over?.(); resolve(res); });
+    });
   }
 
   // A route answered artery.websocket(room): hand the upgrade request to that object, whose

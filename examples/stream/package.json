@@ -1,0 +1,21 @@
+{
+	"name": "artery-stream",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "artery dev",
+		"build": "artery build",
+		"test": "artery test",
+		"deploy": "artery deploy"
+	},
+	"artery": {
+		"package": "stream",
+		"app": "stream.App",
+		"layer": "stream.App.Live"
+	},
+	"devDependencies": {
+		"artery": "file:../..",
+		"cf": "^1.2.0",
+		"wrangler": "^4.177.0"
+	}
+}

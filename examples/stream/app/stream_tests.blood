@@ -1,0 +1,15 @@
+namespace stream
+
+priv fn get(path: str) -> artery.Response needs { stream.App, artery.RequestData } {
+    stream.App.handle(artery.Request.of("GET", path))
+}
+
+test "streamed routes read as whole answers in tests" {
+    provide { artery.Testing, stream.App.Live } {
+        assert get("/ticks/2/200").text_body() == "0 -\n1 -\n"
+        assert get("/events/1/200").text_body() == "event: tick\nid: 0\ndata: 0\n\n"
+        assert get("/big/1").body.len() == 1048576
+        assert get("/breaks").status == 500
+        assert artery.StreamsControl.pieces() == ["half"]
+    }
+}

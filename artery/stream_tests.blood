@@ -1,0 +1,101 @@
+namespace artery
+
+@derive(artery.Routes)
+pub service artery.StApp {
+    @artery.get("/ticks/{n}")
+    fn ticks(n: u64) -> artery.Response fails { artery.BindingError }
+
+    @artery.get("/events")
+    fn events(@artery.from(header) x_who: Option<str>) -> artery.Response fails { artery.BindingError }
+
+    @artery.get("/breaks")
+    fn breaks() -> artery.Response fails { artery.BindingError }
+}
+
+pub layer artery.StApp.Live: artery.StApp needs { artery.Streams, artery.StKept } {
+    fn ticks(n: u64) -> artery.Response fails { artery.BindingError } {
+        let sent: u64 = 0
+        let res = try {
+            artery.stream(status: 201, content_type: "application/x-ndjson") { out =>
+                for i in 0..n {
+                    out.write("$i\n")?
+                    sent += 1
+                    out.pause(200)?
+                }
+            }?
+        } catch {
+            e => {
+                artery.StKept.put("sent", "$sent")?
+                fail e
+            },
+        }
+        res
+    }
+    fn events(x_who: Option<str>) -> artery.Response fails { artery.BindingError } {
+        let more: artery.Headers = artery.Headers.new()
+        more.set("x-for", x_who ?? "nobody")
+        artery.events(headers: more) { out =>
+            out.send(data: "one\ntwo")?
+            out.send(name: "done", id: "7", data: "")?
+        }?
+    }
+    fn breaks() -> artery.Response fails { artery.BindingError } {
+        artery.stream(.{}) { out =>
+            out.write("half")?
+            fail artery.BindingError { binding: "model", reason: "hung up" }
+        }?
+    }
+}
+
+@derive(artery.Kv) @artery.binding("KEPT")
+pub service artery.StKept {
+    fn get(key: str) -> Option<str> fails { artery.BindingError };
+    fn put(key: str, value: str) fails { artery.BindingError };
+}
+
+priv fn st(path: str) -> artery.Response needs { artery.StApp, artery.RequestData } {
+    artery.StApp.handle(artery.Request.of("GET", path))
+}
+
+test "a streamed route reads as one body in tests, and its pieces can be seen" {
+    provide { artery.Testing, artery.StKept.Memory, artery.StApp.Live } {
+        let r = st("/ticks/3")
+        assert r.status == 201 && r.text_body() == "0\n1\n2\n"
+        assert r.headers.get("content-type") == .Some("application/x-ndjson")
+        assert artery.StreamsControl.pieces() == ["0\n", "1\n", "2\n"]
+        assert st("/ticks/0").text_body() == ""
+        assert artery.StreamsControl.pieces().len() == 0
+    }
+}
+
+test "events: whole events, the event stream's headers and the route's own" {
+    provide { artery.Testing, artery.StKept.Memory, artery.StApp.Live } {
+        let r = st("/events")
+        assert artery.StreamsControl.pieces() == ["data: one\ndata: two\n\n", "event: done\nid: 7\ndata: \n\n"]
+        assert r.headers.get("content-type") == .Some("text/event-stream; charset=utf-8")
+        assert r.headers.get("cache-control") == .Some("no-cache") && r.headers.get("x-for") == .Some("nobody")
+    }
+}
+
+test "an event's fields can't add lines of their own" {
+    assert artery.Event { data: "a\r\nb\rc\nd" }.encode() == "data: a\ndata: b\ndata: c\ndata: d\n\n"
+    assert artery.Event { data: "x", name: "a\ndata: y", id: "1\r2", retry_ms: 500 }.encode() == "retry: 500\ndata: x\n\n"
+}
+
+test "when the visitor leaves, the write fails and the route ends" {
+    provide { artery.Testing, artery.StKept.Memory, artery.StApp.Live } {
+        artery.StreamsControl.leave_after(2)
+        let r = st("/ticks/5")
+        assert artery.StreamsControl.pieces() == ["0\n", "1\n"]
+        assert r.status == 500 && r.log == "binding stream: the visitor has left"
+        assert artery.StKept.get("sent")? == .Some("2")
+    }
+}
+
+test "a failure after the first piece reaches artery.Fail, with the piece already gone" {
+    provide { artery.Testing, artery.StKept.Memory, artery.StApp.Live } {
+        let r = st("/breaks")
+        assert r.status == 500 && r.log == "binding model: hung up"
+        assert artery.StreamsControl.pieces() == ["half"]
+    }
+}

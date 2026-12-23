@@ -1,0 +1,6 @@
+/// expect: this call needs `artery.Streams`
+namespace artery.refusals
+
+pub fn artery.refusals.ticks() -> artery.Response fails { artery.BindingError } {
+    artery.stream(.{}) { out => out.write("tick")? }?
+}

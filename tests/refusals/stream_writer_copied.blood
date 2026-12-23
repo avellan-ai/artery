@@ -1,0 +1,6 @@
+/// expect: rejected not_copyable
+namespace artery.refusals
+
+pub fn artery.refusals.copy(mut kept: Vec<artery.Outgoing>) -> artery.Response needs { artery.Streams } fails { artery.BindingError } {
+    artery.stream(.{}) { out => kept.push_linear(out.clone()) }?
+}

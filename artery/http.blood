@@ -261,6 +261,19 @@ pub struct artery.Response {
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
     /// A line for the Worker's log (the host writes it with `console.error`), never sent.
     pub log: str = ""
+    /// Where the body is when it isn't in `body`: an answer already sent piece by piece.
+    pub source: artery.BodySource = artery.BodySource.none()
+}
+
+/// The shim's number for a body that stays in JavaScript. Only `artery.stream` and
+/// `artery.events` make one.
+pub struct artery.BodySource {
+    priv id: u64
+}
+
+/// The body is the Response's own.
+pub fn artery.BodySource.none() -> artery.BodySource {
+    artery.BodySource { id: 0 }
 }
 
 /// A 500 whose `reason` goes to the Worker's log, not to the client.

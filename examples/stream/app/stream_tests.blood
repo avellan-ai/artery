@@ -13,3 +13,17 @@ test "streamed routes read as whole answers in tests" {
         assert artery.StreamsControl.pieces() == ["half"]
     }
 }
+
+test "a model's answer is relayed piece by piece, or passed on whole" {
+    provide { artery.Testing, stream.App.Live } {
+        let head: artery.Headers = artery.Headers.new()
+        head.set("x-model", "m1")
+        artery.FetchControl.reply_in_pieces("http://model.invalid/say", artery.Response { status: 201, headers: head }, ["Hel", "lo"])
+        assert get("/relay/say").text_body() == "Hello" && get("/relay/say").status == 201
+        assert artery.StreamsControl.pieces() == ["Hel", "lo"]
+        assert get("/tokens/say").text_body() == "event: token\ndata: Hel\n\nevent: token\ndata: lo\n\nevent: done\ndata: \n\n"
+        let passed = get("/pass/say")
+        assert passed.status == 201 && passed.text_body() == "Hello" && passed.headers.get("x-model") == .Some("m1")
+        assert get("/pass/other").status == 500
+    }
+}

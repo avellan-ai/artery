@@ -1,10 +1,14 @@
 // Streaming, checked from the outside: runs `artery dev` on this app and reads its answers as a
-// visitor does, with the time each piece arrived.   node check.mjs [port]
+// visitor does, with the time each piece arrived. A stand-in for a model runs beside it, which
+// notes what it sent and when its connections closed.
+//   node check.mjs [pieces|model|slow ..] (default: all, one after the other; PORT, default 8791)
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import zlib from "node:zlib";
 
-const port = Number(process.argv[2] ?? 8791);
+const port = Number(process.env.PORT ?? 8791);
+const parts = process.argv.slice(2);
 const base = `http://127.0.0.1:${port}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = 0;
@@ -47,8 +51,47 @@ function memory() {
 	return Math.round(kb / 1024);
 }
 
+// The model. /say/N/MS sends N words MS apart; /quiet one word and then nothing for a minute;
+// /flood/MB as much as is taken; /gzip a compressed answer; /cut half of one.
+const calls = [];
+const model = http.createServer(async (req, res) => {
+	const [, what, a, b] = req.url.split("/");
+	const call = { what, t0: performance.now(), sent: [], bytes: 0, closed: null, whole: false };
+	const now = () => Math.round(performance.now() - call.t0);
+	calls.push(call);
+	res.on("close", () => { call.closed = now(); call.whole = res.writableFinished; });
+	res.setHeader("x-model", "stand-in");
+	const say = (s) => { call.sent.push(now()); res.write(s); };
+	if (what === "say") {
+		for (let i = 0; i < Number(a) && !res.destroyed; i++) { if (i) await sleep(Number(b)); say(`word${i} `); }
+		res.end();
+	} else if (what === "quiet") {
+		say("hm ");
+	} else if (what === "flood") {
+		const piece = Buffer.alloc(65536, 120);
+		let go = () => {};
+		res.on("drain", () => go()).on("close", () => go());
+		for (let i = 0; i < Number(a) * 16 && !res.destroyed; i++) {
+			call.bytes += piece.length;
+			if (!res.write(piece)) await new Promise((r) => { go = r; });
+		}
+		res.end();
+	} else if (what === "gzip") {
+		res.setHeader("content-encoding", "gzip");
+		res.end(zlib.gzipSync("squeezed ".repeat(1000)));
+	} else {
+		say("half");
+		await sleep(100);
+		res.destroy();
+	}
+}).listen(0, "127.0.0.1");
+await new Promise((r) => model.once("listening", r));
+const last = () => calls[calls.length - 1];
+async function until(f, ms) { for (const t = performance.now(); performance.now() - t < ms && !f(); ) await sleep(10); return f(); }
+
 let log = "";
-const dev = spawn("node", ["../../bin/artery.mjs", "dev", "--port", String(port)], { cwd: import.meta.dirname, detached: true });
+const env = { ...process.env, MODEL_URL: `http://127.0.0.1:${model.address().port}` };
+const dev = spawn("node", ["../../bin/artery.mjs", "dev", "--port", String(port)], { cwd: import.meta.dirname, detached: true, env });
 for (const s of [dev.stdout, dev.stderr]) s.on("data", (d) => { log += d; });
 const stop = () => { try { process.kill(-dev.pid, "SIGKILL"); } catch {} };
 process.on("exit", stop);
@@ -59,50 +102,99 @@ for (let i = 0; ; i++) {
 	await sleep(200);
 }
 
-// --- Pieces ---------------------------------------------------------------------------------
+const checks = {};
 
-const ten = await get("/ticks/10/200", { headers: { "x-who": "ada" } });
-console.log(`     arrived at ${ten.pieces.map((p) => p[0]).join(", ")} ms`);
-check(ten.pieces.length === 10 && ten.end === "whole" && ten.text === Array.from({ length: 10 }, (_, i) => `${i} ada\n`).join(""), "ten pieces arrive one by one");
-check(gaps(ten.pieces).every((g) => g > 150 && g < 300), `200 ms apart (gaps ${gaps(ten.pieces).join(", ")})`);
+// Answers sent piece by piece.
+checks.pieces = async () => {
+	const ten = await get("/ticks/10/200", { headers: { "x-who": "ada" } });
+	console.log(`     arrived at ${ten.pieces.map((p) => p[0]).join(", ")} ms`);
+	check(ten.pieces.length === 10 && ten.end === "whole" && ten.text === Array.from({ length: 10 }, (_, i) => `${i} ada\n`).join(""), "ten pieces arrive one by one");
+	check(gaps(ten.pieces).every((g) => g > 150 && g < 300), `200 ms apart (gaps ${gaps(ten.pieces).join(", ")})`);
 
-const alone = [];
-for (let i = 0; i < 100; i++) alone.push((await get("/hello")).ms);
-const streams = Array.from({ length: 10 }, (_, i) => get("/ticks/10/200", { headers: { "x-who": `visitor-${i}` } }));
-await sleep(300);
-const beside = [];
-for (let t = performance.now(); performance.now() - t < 1200; ) beside.push((await get("/hello")).ms);
-const all = await Promise.all(streams);
-check(all.every((r, i) => r.end === "whole" && r.pieces.length === 10 && r.text === Array.from({ length: 10 }, (_, k) => `${k} visitor-${i}\n`).join("")), "ten streams at once, each reading its own request's header for every piece");
-check(Math.max(...all.map((r) => r.ms)) < 2600, `ten streams take as long as one (${all.map((r) => r.ms).join(", ")} ms)`);
-check(pct(beside, 0.5) <= pct(alone, 0.5) + 5, `ordinary requests meanwhile: p50 ${pct(beside, 0.5)} ms, p90 ${pct(beside, 0.9)} ms of ${beside.length} (alone: ${pct(alone, 0.5)}, ${pct(alone, 0.9)} ms)`);
+	const alone = [];
+	for (let i = 0; i < 100; i++) alone.push((await get("/hello")).ms);
+	const streams = Array.from({ length: 10 }, (_, i) => get("/ticks/10/200", { headers: { "x-who": `visitor-${i}` } }));
+	await sleep(300);
+	const beside = [];
+	for (let t = performance.now(); performance.now() - t < 1200; ) beside.push((await get("/hello")).ms);
+	const all = await Promise.all(streams);
+	check(all.every((r, i) => r.end === "whole" && r.pieces.length === 10 && r.text === Array.from({ length: 10 }, (_, k) => `${k} visitor-${i}\n`).join("")), "ten streams at once, each reading its own request's header for every piece");
+	check(Math.max(...all.map((r) => r.ms)) < 2600, `ten streams take as long as one (${all.map((r) => r.ms).join(", ")} ms)`);
+	check(pct(beside, 0.5) <= pct(alone, 0.5) + 5, `ordinary requests meanwhile: p50 ${pct(beside, 0.5)} ms, p90 ${pct(beside, 0.9)} ms of ${beside.length} (alone: ${pct(alone, 0.5)}, ${pct(alone, 0.9)} ms)`);
 
-const ev = await get("/events/2/2500");
-check(ev.headers["content-type"] === "text/event-stream; charset=utf-8" && ev.text.replaceAll(":\n\n", "") === "event: tick\nid: 0\ndata: 0\n\nevent: tick\nid: 1\ndata: 1\n\n", "server-sent events");
-check(ev.pieces.filter((p) => p[1] === ":\n\n").length === 2, "a comment every second while the route is quiet");
+	const ev = await get("/events/2/2500");
+	check(ev.headers["content-type"] === "text/event-stream; charset=utf-8" && ev.text.replaceAll(":\n\n", "") === "event: tick\nid: 0\ndata: 0\n\nevent: tick\nid: 1\ndata: 1\n\n", "server-sent events");
+	check(ev.pieces.filter((p) => p[1] === ":\n\n").length === 2, "a comment every second while the route is quiet");
 
-const broke = await get("/breaks");
-check(broke.end === "broken" && broke.status === 200 && broke.text === "half", `a failure after the first piece breaks the connection off (${broke.status}, "${broke.text}", ${broke.end})`);
-const head = await get("/ticks/10/200", { method: "HEAD" });
-check(head.status === 200 && head.pieces.length === 0 && head.ms < 200, `HEAD gets the headers and runs none of it (${head.ms} ms)`);
+	const broke = await get("/breaks");
+	check(broke.end === "broken" && broke.status === 200 && broke.text === "half", `a failure after the first piece breaks the connection off (${broke.status}, "${broke.text}", ${broke.end})`);
+	const head = await get("/ticks/10/200", { method: "HEAD" });
+	check(head.status === 200 && head.pieces.length === 0 && head.ms < 200, `HEAD gets the headers and runs none of it (${head.ms} ms)`);
+};
 
-// --- A slow reader ----------------------------------------------------------------------------
+// A fetched answer, relayed or passed on while it arrives.
+checks.model = async () => {
+	for (const how of ["relay", "tokens", "pass"]) {
+		const r = await get(`/${how}/say/10/200`);
+		const words = how === "tokens" ? r.pieces.filter((p) => p[1].includes("word")) : r.pieces;
+		const late = words.map((p, i) => p[0] - last().sent[i]);
+		check(words.length === 10 && r.end === "whole" && r.text.includes("word9"), `${how}: ten pieces, as the model sends them`);
+		console.log(`     each reached the visitor ${late.join(", ")} ms after the visitor asked, less when the model sent it`);
+		if (how === "pass") check(r.headers["x-model"] === "stand-in", "pass: with the model's headers");
+	}
+	for (const how of ["relay", "pass"]) {
+		const z = await get(`/${how}/gzip`);
+		const plain = z.headers["content-encoding"] === "gzip" ? zlib.gunzipSync(Buffer.from(z.text, "latin1")).toString() : z.text;
+		check(plain === "squeezed ".repeat(1000), `${how}: a compressed answer (${z.headers["content-encoding"] ?? "sent plain"}, ${z.text.length} bytes)`);
+		const cut = await get(`/${how}/cut`);
+		check(cut.end === "broken" && cut.text === "half", `${how}: a model that hangs up halfway ("${cut.text}", ${cut.end})`);
+	}
+	// The visitor leaves while the model is talking, and while it is silent.
+	for (const how of ["relay", "pass"]) {
+		await get(`/${how}/say/50/200`, { leave: 500 });
+		const call = last(), left = Math.round(performance.now() - call.t0);
+		check(await until(() => call.closed !== null, 3000) && !call.whole, `${how}: the visitor left at ${left} ms and the model's connection closed at ${call.closed} ms, ${call.sent.length} of 50 words sent`);
+	}
+	await get("/tokens/quiet", { leave: 300 });
+	const call = last(), left = Math.round(performance.now() - call.t0);
+	check(await until(() => call.closed !== null, 3000), `tokens: the visitor left a silent model at ${left} ms and its connection closed at ${call.closed} ms (a comment every 1000 ms)`);
+	check((await get("/ticks/2/10")).text === "0 -\n1 -\n", "and the Worker still answers");
+};
 
-const before = memory();
-const big = await new Promise((resolve) => {
-	let got = 0, peak = 0;
-	const t0 = performance.now();
-	http.get(`${base}/big/100`, { agent: false }, (res) => {
-		res.on("data", (d) => {
-			got += d.length;
-			res.pause();
-			setTimeout(() => res.resume(), 2); // about 25 MB a second at most
-			peak = Math.max(peak, memory());
+// Memory stays flat when the reader is slower than the route, or than the model.
+checks.slow = async () => {
+	const mb = 100, perMs = 12800; // 12.8 MB/s, far less than either sender could do
+	const slowly = (path) => new Promise((resolve) => {
+		let got = 0, peak = 0;
+		const t0 = performance.now(), before = memory();
+		http.get(base + path, { agent: false }, (res) => {
+			res.on("data", (d) => {
+				got += d.length;
+				const early = got / perMs - (performance.now() - t0);
+				if (early > 1) { res.pause(); setTimeout(() => res.resume(), early); }
+				peak = Math.max(peak, memory());
+			});
+			res.on("end", () => resolve({ got, before, peak, s: ((performance.now() - t0) / 1000).toFixed(1) }));
 		});
-		res.on("end", () => resolve({ got, peak, s: (performance.now() - t0) / 1000 }));
 	});
-});
-check(big.got === 100 * 1024 * 1024 && big.peak - before < 60, `100 MB to a slow reader in ${big.s.toFixed(1)} s: the runtime's memory went from ${before} to ${big.peak} MB at most`);
+	for (const how of ["big", "relay/flood", "pass/flood"]) {
+		const r = await slowly(`/${how}/${mb}`);
+		check(r.got === mb * 1024 * 1024 && r.peak - r.before < 60, `${how}: ${mb} MB in ${r.s} s, the runtime's memory went from ${r.before} to ${r.peak} MB at most`);
+	}
+	// A reader who takes the first piece and then stops: how far does the model get?
+	for (const how of ["relay", "pass"]) {
+		const res = await new Promise((r) => http.get(`${base}/${how}/flood/${mb}`, { agent: false }, r));
+		await new Promise((r) => res.once("readable", r));
+		await sleep(1000);
+		const at = last().bytes;
+		await sleep(1000);
+		check(last().bytes === at && at < 40 * 1024 * 1024, `${how}: with the reader stopped, the model stopped too, ${(at / 1048576).toFixed(1)} of ${mb} MB sent`);
+		res.destroy();
+		check(await until(() => last().closed !== null, 3000), `${how}: and its connection closed when that reader left`);
+	}
+};
+
+for (const [name, run] of Object.entries(checks)) if (!parts.length || parts.includes(name)) await run();
 
 dev.removeAllListeners("exit");
 stop();

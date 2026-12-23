@@ -1,0 +1,54 @@
+namespace artery
+
+priv fn from_model() -> artery.Request {
+    artery.Request { method: "POST", url: "https://model.example/chat", body: b"hi" }
+}
+
+test "an opened answer is read as it arrives, to its end" {
+    provide { artery.Testing } {
+        artery.FetchControl.reply_in_pieces("https://model.example/chat", artery.Response { status: 201 }, ["Hel", "lo"])
+        let r = artery.Fetch.open(from_model())?
+        assert r.status == 201
+        assert std.text.from_utf8_lossy(r.next()? ?? []) == "Hel"
+        assert std.text.from_utf8_lossy(r.next()? ?? []) == "lo"
+        assert r.next()? is .None
+        assert artery.Fetch.send(from_model())?.text_body() == "Hello"
+        assert artery.FetchControl.sent().len() == 2
+    }
+}
+
+test "a passed-on answer keeps its status and headers, and what is left of the body" {
+    provide { artery.Testing } {
+        let res = artery.Response.json(203, "")
+        artery.FetchControl.reply_in_pieces("https://model.example/chat", res, ["a", "b", "c"])
+        let r = artery.Fetch.open(from_model())?
+        let _ = r.next()?
+        let out = r.pass_on()?
+        assert out.status == 203 && out.text_body() == "bc"
+        assert out.headers.get("content-type") == .Some("application/json")
+    }
+}
+
+test "stopping says how much was left, and an unknown URL fails" {
+    provide { artery.Testing } {
+        artery.FetchControl.reply_in_pieces("https://model.example/chat", artery.Response {}, ["a", "b", "c"])
+        let r = artery.Fetch.open(from_model())?
+        let _ = r.next()?
+        r.stop()
+        assert artery.FetchControl.unread() == 2
+        let why: str = try { let _ = artery.Fetch.open(artery.Request { url: "https://x/" })?; "" } catch { artery.BindingError { reason, .. } => reason }
+        assert why == "no fake reply for https://x/"
+    }
+}
+
+test "a head from the shim decodes, with the body's number" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(200)
+    let lines: str = "a: 1\nb: x: y\n"
+    b.push_u32_le(lines.len().to_u32())
+    b.push_str(lines)
+    b.push_u32_le(7)
+    let r = artery.decode_incoming(b.view_of()) ?? artery.Incoming { status: 0, headers: artery.Headers.new(), id: 0 }
+    assert r.status == 200 && r.id == 7
+    assert r.headers.get("a") == .Some("1") && r.headers.get("b") == .Some("x: y")
+}

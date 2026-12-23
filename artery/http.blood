@@ -261,12 +261,13 @@ pub struct artery.Response {
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
     /// A line for the Worker's log (the host writes it with `console.error`), never sent.
     pub log: str = ""
-    /// Where the body is when it isn't in `body`: an answer already sent piece by piece.
+    /// Where the body is when it isn't in `body`: an answer already sent piece by piece, or a
+    /// fetched one passed on.
     pub source: artery.BodySource = artery.BodySource.none()
 }
 
-/// The shim's number for a body that stays in JavaScript. Only `artery.stream` and
-/// `artery.events` make one.
+/// The shim's number for a body that stays in JavaScript. Only `artery.stream`,
+/// `artery.events` and `artery.Incoming.pass_on` make one.
 pub struct artery.BodySource {
     priv id: u64
 }

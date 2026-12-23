@@ -1,4 +1,5 @@
-/// artery-stream: a route that answers piece by piece.
+/// artery-stream: answers sent piece by piece, some of them another server's, still arriving.
+/// The variable MODEL is that server's URL (check.mjs runs a stand-in for one).
 namespace stream
 
 @derive(artery.Routes)
@@ -21,9 +22,21 @@ pub service stream.App {
     /// Fails after the first piece.
     @artery.get("/breaks")
     fn breaks() -> artery.Response fails { artery.BindingError }
+
+    /// The model's answer to `path`, read and written on piece by piece.
+    @artery.get("/relay/{*path}")
+    fn relay(path: str) -> artery.Response fails { artery.BindingError }
+
+    /// The same, each piece as an event.
+    @artery.get("/tokens/{*path}")
+    fn tokens(path: str) -> artery.Response fails { artery.BindingError }
+
+    /// The model's answer to `path`, handed on.
+    @artery.get("/pass/{*path}")
+    fn pass(path: str) -> artery.Response fails { artery.BindingError }
 }
 
-pub layer stream.App.Live: stream.App needs { artery.Streams, artery.RequestData } {
+pub layer stream.App.Live: stream.App needs { artery.Streams, artery.Fetch, artery.Vars, artery.RequestData } {
     fn hello() -> str { "hello\n" }
 
     fn ticks(n: u64, ms: u64, req: artery.Request) -> artery.Response fails { artery.BindingError } {
@@ -58,4 +71,27 @@ pub layer stream.App.Live: stream.App needs { artery.Streams, artery.RequestData
             fail artery.BindingError { binding: "model", reason: "hung up" }
         }?
     }
+
+    fn relay(path: str) -> artery.Response fails { artery.BindingError } {
+        let answer: artery.Incoming = ask(path)?
+        artery.stream(status: answer.status) { out =>
+            while answer.next()? is .Some(piece) { out.write(piece)? }
+        }?
+    }
+
+    fn tokens(path: str) -> artery.Response fails { artery.BindingError } {
+        let answer: artery.Incoming = ask(path)?
+        artery.events(beat_ms: 1000) { out =>
+            while answer.next()? is .Some(piece) { out.send(name: "token", data: std.text.from_utf8_lossy(piece))? }
+            out.send(name: "done")?
+        }?
+    }
+
+    fn pass(path: str) -> artery.Response fails { artery.BindingError } {
+        ask(path)?.pass_on()?
+    }
+}
+
+priv fn ask(path: str) -> artery.Incoming needs { artery.Fetch, artery.Vars } fails { artery.BindingError } {
+    artery.Fetch.open(artery.Request { url: "${artery.Vars.get("MODEL") ?? "http://model.invalid"}/$path" })?
 }

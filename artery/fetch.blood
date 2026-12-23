@@ -4,12 +4,59 @@
 ///     let res = artery.Fetch.send(artery.Request { url: "https://api.example.com/x" })?
 ///     let res = artery.fetch_url("https://api.example.com/x")?
 ///
+/// `send` reads the whole answer first. `open` answers as soon as the status and headers are in, and
+/// the body is read as it arrives, or handed on without passing through the module:
+///
+///     let answer: artery.Incoming = artery.Fetch.open(req)?
+///     artery.stream(.{}) { out =>
+///         while answer.next()? is .Some(piece) { out.write(piece)? }
+///     }?
+///     // or
+///     artery.Fetch.open(req)?.pass_on()?
+///
+/// A body still open when the request (or the Durable Object call) ends, or when the visitor
+/// leaves, is stopped, so the other side needn't go on sending.
+///
 /// On the Worker, `artery.Fetch.Live` (artery_host) calls the global `fetch`. In tests, `artery.Fetch.Fake`
 /// answers each URL with what a test set (`artery.FetchControl.reply`) and keeps what was sent.
 namespace artery
 
 pub service artery.Fetch {
     fn send(req: artery.Request) -> artery.Response fails { artery.BindingError };
+    fn open(req: artery.Request) -> artery.Incoming fails { artery.BindingError };
+    /// Body `id`'s next piece, when it is here (`answer.next()`).
+    fn next(id: u64) -> Option<Vec<u8>> fails { artery.BindingError };
+    /// Stops body `id` (`answer.stop()`).
+    fn stop(id: u64);
+    /// Marks body `id` as the route's answer (`answer.pass_on()`), and answers what is left of it
+    /// where it was kept (the test layer; on the Worker it goes to the visitor unread).
+    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError };
+}
+
+/// An answer whose body is still arriving.
+pub struct artery.Incoming {
+    pub status: u16
+    pub headers: artery.Headers
+    priv id: u64
+}
+
+/// The body's next piece, once it is here, in whatever sizes it arrives (a character or a line
+/// may be split between two); none at its end. A body that breaks off fails.
+pub fn artery.Incoming.next(r: artery.Incoming) -> Option<Vec<u8>> needs { artery.Fetch } fails { artery.BindingError } {
+    artery.Fetch.next(r.id)?
+}
+
+/// Stops the body: the rest isn't wanted.
+pub fn artery.Incoming.stop(move r: artery.Incoming) needs { artery.Fetch } {
+    artery.Fetch.stop(r.id)
+}
+
+/// The route's answer: this status, these headers and what is left of the body, straight from
+/// there to the visitor. The route is done meanwhile, so nothing is held for it. Headers may still
+/// be changed on the Response.
+pub fn artery.Incoming.pass_on(move r: artery.Incoming) -> artery.Response needs { artery.Fetch } fails { artery.BindingError } {
+    let left: Vec<u8> = artery.Fetch.rest(r.id)?
+    artery.Response { status: r.status, headers: r.headers.clone(), body: std.bytes.Bytes.from_vec(left), source: artery.BodySource { id: r.id } }
 }
 
 /// A GET of `url`.
@@ -21,32 +68,114 @@ pub fn artery.fetch_url(url: str) -> artery.Response needs { artery.Fetch } fail
 pub service artery.FetchControl {
     /// A request for exactly `url` answers `res`.
     fn reply(url: str, res: artery.Response);
+    /// The same, with a body that arrives as `pieces` when the request is opened (`artery.Fetch.open`).
+    fn reply_in_pieces(url: str, res: artery.Response, pieces: Vec<str>);
     /// Every request so far, in order.
     fn sent() -> Vec<artery.Request>;
+    /// How many pieces of opened bodies were left unread when they were stopped.
+    fn unread() -> u64;
 }
 
 priv struct FetchFakeState {
-    replies: Vec<(str, artery.Response)>
+    replies: Vec<(str, artery.Response, Vec<Vec<u8>>)>
     sent: Vec<artery.Request>
+    /// Opened bodies by id less one: what is left of each, and whether it is still open.
+    open: Vec<(Vec<Vec<u8>>, bool)>
+    unread: u64
+}
+
+/// The canned answer for `req`, which is noted as sent.
+priv fn fake_reply(mut st: FetchFakeState, req: artery.Request) -> Option<(artery.Response, Vec<Vec<u8>>)> {
+    st.sent.push(req.clone())
+    let got: Option<(artery.Response, Vec<Vec<u8>>)> = .None
+    for r in st.replies { if r.0 == req.url { got = .Some((r.1.clone(), r.2.clone())) } }
+    got
+}
+
+priv fn no_reply(req: artery.Request) -> artery.BindingError {
+    artery.BindingError { binding: "fetch", reason: "no fake reply for ${req.url}" }
+}
+
+priv fn no_body() -> artery.BindingError {
+    artery.BindingError { binding: "fetch", reason: "that body isn't open in this request" }
 }
 
 /// Outgoing HTTP for tests: canned answers by URL; any other URL fails as the network would.
 pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
     let state: std.sync.Shared<std.sync.Mutex<FetchFakeState>> =
-        std.sync.Shared.new_mutex<FetchFakeState>(FetchFakeState { replies: [], sent: [] })
+        std.sync.Shared.new_mutex<FetchFakeState>(FetchFakeState { replies: [], sent: [], open: [], unread: 0 })
     fn send(req: artery.Request) -> artery.Response fails { artery.BindingError } {
-        let got: Option<artery.Response> = .None
-        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
-            st.sent.push(req.clone())
-            for r in st.replies { if r.0 == req.url { got = .Some(r.1.clone()) } }
-        }
+        let got: Option<(artery.Response, Vec<Vec<u8>>)> = .None
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => got = fake_reply(mut st, req) }
         match got {
-            .Some(res) => res,
-            .None => fail artery.BindingError { binding: "fetch", reason: "no fake reply for ${req.url}" },
+            .Some(r) => r.0,
+            .None => fail no_reply(req),
         }
     }
+    fn open(req: artery.Request) -> artery.Incoming fails { artery.BindingError } {
+        let got: Option<(artery.Response, Vec<Vec<u8>>)> = .None
+        let id: u64 = 0
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
+            got = fake_reply(mut st, req)
+            if got is .Some(r) { st.open.push((r.1.clone(), true)) }
+            id = st.open.len()
+        }
+        match got {
+            .Some(r) => artery.Incoming { status: r.0.status, headers: r.0.headers.clone(), id },
+            .None => fail no_reply(req),
+        }
+    }
+    fn next(id: u64) -> Option<Vec<u8>> fails { artery.BindingError } {
+        let piece: Option<Vec<u8>> = .None
+        let ok: bool = false
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
+            ok = id > 0 && id <= st.open.len() && st.open[id - 1].1
+            if ok && st.open[id - 1].0.len() > 0 {
+                let left: Vec<Vec<u8>> = st.open[id - 1].0.clone()
+                piece = .Some(left[0].clone())
+                st.open[id - 1] = (left.slice(1, left.len()), true)
+            }
+        }
+        if !ok { fail no_body() }
+        piece
+    }
+    fn stop(id: u64) {
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
+            if id > 0 && id <= st.open.len() && st.open[id - 1].1 {
+                st.unread += st.open[id - 1].0.len()
+                st.open[id - 1] = ([], false)
+            }
+        }
+    }
+    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError } {
+        let out: Vec<u8> = []
+        let ok: bool = false
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st =>
+            ok = id > 0 && id <= st.open.len() && st.open[id - 1].1
+            if ok {
+                for p in st.open[id - 1].0 { for b in p { out.push(b) } }
+                st.open[id - 1] = ([], false)
+            }
+        }
+        if !ok { fail no_body() }
+        out
+    }
     fn reply(url: str, res: artery.Response) {
-        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => st.replies.push((url.clone(), res.clone())) }
+        let whole: Vec<Vec<u8>> = if res.body.len() == 0 { [] } else { [res.body.view_of().to_vec()] }
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => st.replies.push((url.clone(), res.clone(), whole)) }
+    }
+    fn reply_in_pieces(url: str, res: artery.Response, pieces: Vec<str>) {
+        let all: str = ""
+        let parts: Vec<Vec<u8>> = []
+        for p in pieces { all.push(p); parts.push(std.bytes.of_str(p)) }
+        let whole: artery.Response = res.clone()
+        whole.body = std.bytes.Bytes.from_vec(std.bytes.of_str(all))
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => st.replies.push((url.clone(), whole, parts)) }
+    }
+    fn unread() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex<FetchFakeState, ()>(state) { mut st => n = st.unread }
+        n
     }
     fn sent() -> Vec<artery.Request> {
         let out: Vec<artery.Request> = []
@@ -59,13 +188,27 @@ pub layer artery.Fetch.Fake: artery.Fetch, artery.FetchControl {
 /// (u32 length + text), body (u32 length + bytes).
 pub fn artery.decode_response(b: [u8]) -> artery.Response fails { std.Malformed } {
     let at: u64 = 0
+    let (status, headers): (u16, artery.Headers) = read_head(b, mut at)?
+    let body: Vec<u8> = artery.wire_bytes(b, mut at)?
+    artery.Response { status, headers, body: std.bytes.Bytes.from_vec(body) }
+}
+
+/// An opened answer as the shim sends it back: status and headers as above, then the number its
+/// body is read by (u32).
+pub fn artery.decode_incoming(b: [u8]) -> artery.Incoming fails { std.Malformed } {
+    let at: u64 = 0
+    let (status, headers): (u16, artery.Headers) = read_head(b, mut at)?
+    let id: u64 = artery.wire_u32(b, mut at)?
+    artery.Incoming { status, headers, id }
+}
+
+priv fn read_head(b: [u8], mut at: u64) -> (u16, artery.Headers) fails { std.Malformed } {
     let status: u64 = artery.wire_u32(b, mut at)?
     let lines: str = artery.wire_str(b, mut at)?
-    let body: Vec<u8> = artery.wire_bytes(b, mut at)?
     let headers: artery.Headers = artery.Headers.new()
     for line in lines.split("\n") {
         let i: u64 = line.find(": ") ?? line.len()
         if i > 0 && i < line.len() { headers.add(line[0..i].clone(), line[i + 2..].clone()) }
     }
-    artery.Response { status: status.to_u16(), headers, body: std.bytes.Bytes.from_vec(body) }
+    (status.to_u16(), headers)
 }

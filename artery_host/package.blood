@@ -6,6 +6,6 @@ Package {
     name: "artery_host"
     deps: [Dep { name: "artery" }]
     ffi: Ffi {
-        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_respond_open", "artery_stream_open", "artery_stream_write", "artery_stream_pause", "artery_stream_end", "artery_log", "artery_req_header", "artery_req_headers", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_object_reply"]
+        symbols: ["artery_kv_get", "artery_kv_put", "artery_kv_delete", "artery_kv_list", "artery_var", "artery_take", "artery_pending", "artery_d1", "artery_fetch", "artery_fetch_open", "artery_fetch_next", "artery_fetch_stop", "artery_fetch_pass", "artery_r2_get", "artery_r2_head", "artery_r2_put", "artery_r2_delete", "artery_r2_list", "artery_respond", "artery_respond_open", "artery_stream_open", "artery_stream_write", "artery_stream_pause", "artery_stream_end", "artery_log", "artery_req_header", "artery_req_headers", "artery_do_call", "artery_st_get", "artery_st_put", "artery_st_delete", "artery_st_list", "artery_st_sql", "artery_st_alarm_set", "artery_st_alarm_get", "artery_st_alarm_delete", "artery_ws_send", "artery_ws_list", "artery_ws_close", "artery_object_reply"]
     }
 }

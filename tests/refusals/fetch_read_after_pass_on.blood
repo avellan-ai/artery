@@ -1,0 +1,9 @@
+/// expect: use of moved value `answer`
+namespace artery.refusals
+
+pub fn artery.refusals.both(req: artery.Request) -> artery.Response needs { artery.Fetch } fails { artery.BindingError } {
+    let answer: artery.Incoming = artery.Fetch.open(req)?
+    let res: artery.Response = answer.pass_on()?
+    let _ = answer.next()?
+    res
+}

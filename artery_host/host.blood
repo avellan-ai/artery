@@ -16,6 +16,12 @@ pub extern service artery.host.Sys {
     fn pending() -> i32 = "artery_pending";
     fn d1(binding: [u8], sql: [u8], params: [u8], rows: u32) -> i32 = "artery_d1";
     fn fetch(req: [u8]) -> i32 = "artery_fetch";
+    /// A fetch whose body stays in JavaScript under a number: read a piece at a time (JSPI: waits
+    /// for the piece), stopped, or passed on as the answer.
+    fn fetch_open(req: [u8]) -> i32 = "artery_fetch_open";
+    fn fetch_next(id: u32) -> i32 = "artery_fetch_next";
+    fn fetch_stop(id: u32) = "artery_fetch_stop";
+    fn fetch_pass(id: u32) -> i32 = "artery_fetch_pass";
     fn r2_get(binding: [u8], key: [u8]) -> i32 = "artery_r2_get";
     fn r2_head(binding: [u8], key: [u8]) -> i32 = "artery_r2_head";
     fn r2_put(binding: [u8], key: [u8], body: [u8], content_type: [u8]) -> i32 = "artery_r2_put";
@@ -178,13 +184,36 @@ pub layer artery.Streams.Live: artery.Streams needs { artery.host.Sys } {
 
 pub layer artery.Fetch.Live: artery.Fetch needs { artery.host.Sys, artery.RequestData } {
     fn send(req: artery.Request) -> artery.Response fails { artery.BindingError } {
-        // The Worker's own request (passed on, say) brings its headers out of JavaScript.
-        let out: artery.Request = artery.Request { method: req.method.clone(), url: req.url.clone(), headers: req.all_headers(), body: req.body.clone() }
-        let n: i32 = artery.host.Sys.fetch(artery.encode_request(out).view_of())
+        let n: i32 = artery.host.Sys.fetch(outgoing(req).view_of())
         if n < 0 { fail failed("fetch", n) }
         let bytes: Vec<u8> = taken_bytes(n)
         try { artery.decode_response(bytes)? } catch { std.Malformed { .. } => fail malformed("fetch") }
     }
+    fn open(req: artery.Request) -> artery.Incoming fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.fetch_open(outgoing(req).view_of())
+        if n < 0 { fail failed("fetch", n) }
+        let bytes: Vec<u8> = taken_bytes(n)
+        try { artery.decode_incoming(bytes)? } catch { std.Malformed { .. } => fail malformed("fetch") }
+    }
+    fn next(id: u64) -> Option<Vec<u8>> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.fetch_next(small(id))
+        if n == -1 { return .None }
+        if n < 0 { fail failed("fetch", n) }
+        .Some(taken_bytes(n))
+    }
+    fn stop(id: u64) { artery.host.Sys.fetch_stop(small(id)) }
+    fn rest(id: u64) -> Vec<u8> fails { artery.BindingError } {
+        let n: i32 = artery.host.Sys.fetch_pass(small(id))
+        if n < 0 { fail failed("fetch", n) }
+        []
+    }
+}
+
+/// `req` in the shim's format. The Worker's own request (passed on, say) brings its headers out
+/// of JavaScript.
+priv fn outgoing(req: artery.Request) -> std.bytes.Bytes needs { artery.RequestData } {
+    let out: artery.Request = artery.Request { method: req.method.clone(), url: req.url.clone(), headers: req.all_headers(), body: req.body.clone() }
+    artery.encode_request(out)
 }
 
 pub layer artery.R2Host.Live: artery.R2Host needs { artery.host.Sys } {

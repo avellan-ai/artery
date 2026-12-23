@@ -4,8 +4,9 @@
 // The module gets a request's method, URL and (for routes that read it) body; its headers stay
 // here, and the module asks for one when it reads it (artery_req_header, synchronous).
 // Each request gets an instance to itself; the instance goes back to a small pool afterwards.
-// Imports that wait on the Worker (KV, D1, R2, fetch) are JSPI-suspending, so a route that may
-// wait runs the export through WebAssembly.promising; one known not to wait calls it directly.
+// Imports that wait on the Worker (KV, D1, R2, fetch, a streamed answer) are JSPI-suspending, so
+// a route that may wait runs the export through WebAssembly.promising; one known not to wait
+// calls it directly.
 // Costs measured on Cloudflare and workerd are in DESIGN.md ("The Worker side").
 
 const enc = new TextEncoder();
@@ -21,6 +22,7 @@ const EMPTY = new Uint8Array(0);
 const NO_HEADERS = [];
 const GONE = "the visitor has left";
 const GONE_MAX = 1000;
+const NO_BODY = "that body isn't open in this request";
 const HANDLE_MAX = 0x7fffffff;
 const WARM_HEADERS = [["accept", "*/*"], ["accept-encoding", "gzip, br"], ["cf-connecting-ip", "192.0.2.1"], ["cf-ray", "0000000000000000"], ["host", "artery.invalid"], ["user-agent", "artery-warm-up"]];
 
@@ -248,6 +250,11 @@ class Answer {
   broken() { this.ended = true; clearInterval(this.timer); this.out.error(new Error("artery: the answer broke off")); }
 }
 
+// Stops every fetch in `bodies` but `kept`, so that nobody sends what nobody will read.
+function stopBodies(bodies, kept = null) {
+  if (bodies) for (const b of bodies.values()) if (b !== kept) b.stop.abort();
+}
+
 function headerPairs(lines) {
   const headers = [];
   for (const line of lines.split("\n")) {
@@ -262,7 +269,7 @@ export function blood(module, options = {}) {
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, req: null, reqId: 0, object: null, reply: null, begin: null, answer: null };
+    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, req: null, reqId: 0, object: null, reply: null, begin: null, answer: null, bodies: null };
     let inst;
     // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
     // anything, so the request can be run again under JSPI without having started any I/O.
@@ -296,6 +303,18 @@ export function blood(module, options = {}) {
       return why ? null : a;
     };
     const stayed = (a) => { if (a.gone) hold(GONE); return a.gone ? -2 : 0; };
+    // Fetches whose bodies the run has open, by number; what is still open when it ends is stopped.
+    const opened = () => {
+      const id = nextHandle(), body = { stop: new AbortController(), res: null, reader: null };
+      (ctx.bodies ??= new Map()).set(id, body);
+      return [id, body];
+    };
+    const send = (rp, rn, signal) => {
+      const r = decodeRequest(read(rp, rn));
+      return globalThis.fetch(r.url, { method: r.method, headers: r.headers, body: r.body.length ? r.body : undefined, signal });
+    };
+    const responseHead = (res) => new Out().u32(res.status).str([...res.headers].map(([k, v]) => `${k}: ${v}\n`).join(""));
+    const failFetch = (e) => { hold(ctx.answer?.gone ? GONE : String(e?.message ?? e)); return -2; };
     const failR2 = (name, err) => { hold(err ? String(err) : `no R2 bucket bound as ${name}`); return -2; };
     const imports = { env: {
       artery_kv_get: io(async (bp, bn, kp, kn) => {
@@ -353,13 +372,38 @@ export function blood(module, options = {}) {
         } catch (e) { hold(String(e?.message ?? e)); return -2; }
       }),
       artery_fetch: io(async (rp, rn) => {
+        // Beside a streamed answer, a visitor who leaves stops this fetch too.
+        const [id, body] = ctx.answer ? opened() : [0, null];
         try {
-          const r = decodeRequest(read(rp, rn));
-          const res = await globalThis.fetch(r.url, { method: r.method, headers: r.headers, body: r.body.length ? r.body : undefined });
-          const lines = [...res.headers].map(([k, v]) => `${k}: ${v}\n`).join("");
-          return hold(new Out().u32(res.status).str(lines).bytes(new Uint8Array(await res.arrayBuffer())).done());
-        } catch (e) { hold(String(e?.message ?? e)); return -2; }
+          const res = await send(rp, rn, body?.stop.signal);
+          return hold(responseHead(res).bytes(new Uint8Array(await res.arrayBuffer())).done());
+        } catch (e) { return failFetch(e); } finally { if (id) ctx.bodies?.delete(id); }
       }),
+      artery_fetch_open: io(async (rp, rn) => {
+        const [id, body] = opened();
+        try {
+          body.res = await send(rp, rn, body.stop.signal);
+          return hold(responseHead(body.res).u32(id).done());
+        } catch (e) { ctx.bodies.delete(id); return failFetch(e); }
+      }),
+      artery_fetch_next: io(async (id) => {
+        const body = ctx.bodies?.get(id >>> 0);
+        if (!body) return failFetch(NO_BODY);
+        if (!body.res.body) return -1;
+        try {
+          body.reader ??= body.res.body.getReader();
+          for (;;) {
+            const { done, value } = await body.reader.read();
+            if (done) return -1;
+            if (value.length) return hold(value);
+          }
+        } catch (e) { return failFetch(e); }
+      }),
+      artery_fetch_stop: (id) => {
+        ctx.bodies?.get(id >>> 0)?.stop.abort();
+        ctx.bodies?.delete(id >>> 0);
+      },
+      artery_fetch_pass: (id) => (ctx.bodies?.has(id >>> 0) ? 0 : failFetch(NO_BODY)),
       artery_r2_get: io(async (bp, bn, kp, kn) => {
         const name = text(bp, bn), b = r2(name);
         if (!b) return failR2(name);
@@ -447,7 +491,7 @@ export function blood(module, options = {}) {
         if (!ctx.begin) { hold("only a route streams an answer"); return -2; }
         if (ctx.answer) { hold("this request's answer has already begun"); return -2; }
         if (ctx.req.method === "HEAD") return 0;
-        const answer = new Answer(nextHandle(), beat >>> 0, () => {});
+        const answer = new Answer(nextHandle(), beat >>> 0, () => { if (ctx.answer === answer) stopBodies(ctx.bodies); });
         try { ctx.begin(new Response(answer.body, { status, headers: headerPairs(text(hp, hn)) })); }
         catch (e) { clearInterval(answer.timer); hold(String(e?.message ?? e)); return -2; }
         ctx.answer = answer;
@@ -703,6 +747,9 @@ export function blood(module, options = {}) {
     const finish = (e) => {
       const out = ctx.out, answer = ctx.answer;
       const ok = e === null && out !== null;
+      const passed = ok && !answer && out.open ? ctx.bodies?.get(out.open) : null;
+      stopBodies(ctx.bodies, passed);
+      ctx.bodies = null;
       ctx.sync = false;
       ctx.env = null;
       ctx.req = null;
@@ -729,6 +776,7 @@ export function blood(module, options = {}) {
       if (out.r2) return serveR2(request, out, env);
       if (out.ws) return connect(request, out, env, state.exec);
       const noBody = method === "HEAD" || out.status === 204 || out.status === 304;
+      if (out.open) return passOn(passed, out, noBody);
       return new Response(noBody || out.body === null ? null : out.body, { status: out.status, headers: out.headers });
     };
     const ran = () => { ex.blood_free(p, size); return finish(null); };
@@ -747,6 +795,18 @@ export function blood(module, options = {}) {
       };
       it.handle(p, used).then(ran, stopped).then((res) => { over?.(); resolve(res); });
     });
+  }
+
+  // A route answered with a fetched body it didn't read (to the end): the runtime joins the two,
+  // so the body never enters the module, and stops the fetch when the visitor leaves.
+  function passOn(body, out, noBody) {
+    if (!body) {
+      console.error(`artery: the route passed on a body that isn't its request's`);
+      return new Response("Internal Server Error\n", { status: 500 });
+    }
+    if (noBody) body.stop.abort();
+    body.reader?.releaseLock();
+    return new Response(noBody ? null : body.res.body, { status: out.status, headers: out.headers });
   }
 
   // A route answered artery.websocket(room): hand the upgrade request to that object, whose
@@ -836,6 +896,8 @@ export function blood(module, options = {}) {
       console.error(`artery: ${binding} ${op} trapped:`, e?.message ?? e, trapMessage(it.inst));
     }
     const reply = ctx.reply;
+    stopBodies(ctx.bodies);
+    ctx.bodies = null;
     ctx.env = null;
     ctx.object = null;
     ctx.reply = null;

@@ -6,7 +6,9 @@ test "requests round-trip through the shim's byte format" {
     let bytes = artery.encode_request(r)
     let back = artery.decode_request(bytes.view_of()) ?? artery.Request {}
     assert back.method == "POST" && back.url == "https://x/notes?a=1" && back.text() == "text=hi"
-    assert (back.header("Content-Type") ?? "") == "application/x-www-form-urlencoded"
+    provide { artery.RequestData.Memory } {
+        assert (back.header("Content-Type") ?? "") == "application/x-www-form-urlencoded"
+    }
     assert try { let _ = artery.decode_request(bytes.view_of()[0..9])?; false } catch { std.Malformed { .. } => true }
 }
 

@@ -17,6 +17,7 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | Escaping HTML builder with trailing closures | ✅ | `artery/html.blood` |
 | `@derive(artery.Routes)` on a service: typed path params, 404/405 + `Allow`, HEAD, `artery.Fail` errors | ✅ | `artery/routes.blood`, `artery/router.blood` |
 | Query, form (urlencoded + multipart), header, cookie and JSON parameters by `@artery.from(..)`, 400s | ✅ | `artery/inputs.blood` |
+| Lazy request headers: `req.header` / `req.cookie` / header and cookie parameters ask the shim for one header when read (`artery.RequestData`) | ✅ | `artery/http.blood`, `artery_host/host.blood` |
 | Bindings as services: `artery.Kv`, `artery.D1`, `artery.R2`, `artery.Fetch`, `artery.Vars` | ✅ | `artery/bindings.blood`, `artery/d1.blood`, `artery/r2.blood`, `artery/fetch.blood` |
 | Test layers for every binding, bundled as `artery.Testing` | ✅ | same files |
 | Durable Objects: `@derive(artery.DurableObject)` services, typed stubs, storage (KV, SQL), alarms, hibernatable WebSockets, test layers | ✅ | `artery/objects.blood`, `examples/chat` |
@@ -24,7 +25,7 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
-| 51 native tests, 42 compile-fail fixtures | ✅ | `blood test`, `sh tests/refusals/check.sh` |
+| 52 native tests, 42 compile-fail fixtures (run in parallel) | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
 ## An app
 
@@ -80,8 +81,9 @@ test "typed parameters, 404 and 405" {
 ## Routing
 
 `@derive(artery.Routes)` on a service writes
-`fn {T}.handle(req: artery.Request) -> artery.Response needs { {T} }`, and
-`fn {T}.route_info(req) -> u64` (which route would answer, and whether it takes the request; the
+`fn {T}.handle(req: artery.Request) -> artery.Response needs { {T} }` (plus `artery.RequestData`
+when a route has query, form, header, cookie or JSON parameters), and
+`fn {T}.route_info(req) -> u64` (which route would answer, and whether it reads the body; the
 Worker's shim asks it first, see "The Worker side"). Because the routes are a
 service's operations, a route's implementation can `needs { .. }` anything (on its layer), which
 a table of function pointers could not (`fn(..) needs { S }` is not a type in Blood).
@@ -166,10 +168,11 @@ pub service notes.App {
   form body are split once) and checks it; then infallible getters by index
   (`artery.Inputs.opt_u64(route_in, 1)`). JSON is `let route_j: T = try { artery.json_body<T>(req)? }
   catch { e => return artery.fail_response(e) }`.
-- **What crosses to the module:** the derive also writes `{T}.route_needs()`, the header names
-  and body each route reads when it doesn't take `artery.Request`. The shim reads that table once
-  per isolate (export `artery_needs`) and hands such a route only those headers
-  (`request.headers.get` per name) and the body only if it reads one. See "After the parameters".
+- **What crosses to the module:** method, URL and, for a route that reads it (form or JSON
+  parameters, or the whole `artery.Request`), the body. Header and cookie parameters are looked
+  up one at a time through `artery.RequestData`, the same as `req.header`; see "Lazy request
+  headers". (Before that, the derive wrote `{T}.route_needs()`, a table of the header names each
+  route read, for the shim to copy just those in; it is gone.)
 
 What the derive writes is deliberately small: per route, `if artery.route_hit(req, M, P) { let
 route_p = artery.route_params(req, P); if <typed guards> { return <op call, converted> } }`, then
@@ -494,12 +497,13 @@ Clean timings for a new app: `artery test` 5.5 s, `artery build` 4 s, a rebuild 
 ```
 JS shim (js/shim.mjs)                     Blood module (wasm32-unknown-unknown cdylib)
 ---------------------                     ----------------------------------------------
-method + url -> bytes --blood_alloc-->
-artery_route(ptr, len) ----------------->  app.App.route_info(req): route number, takes Request?
-[headers + body -> bytes, if it does]
+method + url + handle -> bytes --blood_alloc-->
+artery_route(ptr, len) ----------------->  app.App.route_info(req): route number, reads body?
+[+ body, if it does]
 artery_handle(ptr, len) ---------------->  artery_handle(req: [u8]) -> u32
   (through promising() unless the route     provide { artery.host.Worker, *.Live, app.App.Live }
    is known not to wait)
+env.artery_req_header(handle, name) <--      req.header("content-type") (sync, no JSPI)
 env.artery_kv_get / _d1 / _fetch /  <----      Notes.get(..), Db.query(..), ..
   _r2_* (WebAssembly.Suspending)               (the Blood stack is suspended meanwhile)
 env.artery_take                   <-----       copies the answer in
@@ -509,11 +513,11 @@ new Response(...)
 
 - **JSPI works with Blood's wasm**, locally (Node 24, workerd) and on Cloudflare, for every
   binding call.
-- **Only what a route can see crosses over.** The shim first sends method and URL to
-  `artery_route` (the Routes derive's `route_info`, exported by the CLI's glue). Headers and body
-  are read and copied in only when the matched operation takes `artery.Request`: a Cloudflare
-  request carries ~18 headers, and turning them into JS strings and bytes was the largest part of
-  the gap to a JS Worker.
+- **Headers stay in JavaScript.** The shim sends method, URL and a request handle to
+  `artery_route` (the Routes derive's `route_info`, exported by the CLI's glue), and the body too
+  only when the matched operation reads it. A header crosses when Blood reads it: a Cloudflare
+  request carries ~18 headers, and turning them all into JS strings and bytes was the largest
+  part of the gap to a JS Worker. See "Lazy request headers".
 - **JSPI only when a route waits.** A `promising` call costs ~20 µs on workerd. The shim learns,
   per route and isolate: after two JSPI runs with no binding call, the route runs through the
   plain export. If such a run reaches a binding after all, the shim refuses the call before it
@@ -636,14 +640,47 @@ So about 50 µs a request saved, which is most of what `/kv` paid over `/hello` 
 Cloudflare; ~19 µs remain (the request written a second time with the named headers, and
 `artery.inputs`). Not re-measured on Cloudflare.
 
+### Lazy request headers (2026-12-23)
+
+Matthew's idea: rather than the shim copying headers in (all of them for a route that took
+`artery.Request`, the named ones for header parameters), the request keeps a handle to the
+JavaScript Request and Blood asks for a header when it reads one.
+
+- **The handle.** `artery.Request.handle` is an `artery.RequestHandle` (opaque: only the shim's
+  bytes, decoded in `artery/wire.blood`, make a non-empty one). The shim gives every request it
+  serves a fresh number, sets it as the instance's current request just for the run, and clears
+  it on every way out. The imports answer only for the current number, so a Request value that
+  outlives its request (the instances are pooled and serve many) finds nothing.
+- **The service.** Blood's effects are explicit: a struct method can't call a host import without
+  `needs`. So `req.header(name)`, `req.cookie(name)` and `req.all_headers()` need
+  `artery.RequestData` (`header(handle, name)`, `headers(handle)`). `artery.RequestData.Live` is
+  in `artery.host.Worker` and calls `env.artery_req_header` / `artery_req_headers`, plain
+  synchronous imports (no JSPI, nothing waits). `artery.RequestData.Memory` is in
+  `artery.Testing`: a test's request carries its headers in `req.headers`, which `req.header`
+  reads first, so the memory layer has nothing to add.
+- **What apps write.** A layer whose operations call `req.header(..)` adds `artery.RequestData` to
+  its `needs` (the template's `upload`), and so does a test helper that calls `{T}.handle` when
+  the app has query, form, header, cookie or JSON parameters. Tests themselves don't change,
+  since `artery.Testing` provides it.
+- **The body** still crosses up front, but only for routes that read it: `route_info`'s low bit
+  now means "reads the body" (takes `artery.Request`, or has form or JSON parameters). Reading it
+  lazily would need a suspending import for `arrayBuffer()`, so JSPI on every such route.
+- **The query** is parsed from the URL, which the module has anyway.
+- **Passing the request on** (`artery.Fetch.send(req)`): `Fetch.Live` copies its headers out
+  first (`req.all_headers()`), so they go with it.
+- `{T}.route_needs`, the `artery_needs` export and `artery_give` are gone. Not measured (no
+  benchmark runs this time): a route that takes `artery.Request` and reads one header now pays
+  for one header instead of ~18, and header parameters no longer write the request twice.
+
 Right after a deploy, about half the requests got Cloudflare's `error code: 1042`/`1104` for
 roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
 
 ## Open problems
 
 1. **CPU overhead vs JS** (above): now ~0.1 ms at the median for pure routes and ~0.2 ms for
-   binding routes (less for routes that used to take the request for a header). Next: one
-   decode for probe and handle, and the JSPI cost of each binding call.
+   binding routes (less for routes that used to take the request for a header, and since lazy
+   headers, unmeasured, for any route that reads few). Next: one decode for probe and handle,
+   and the JSPI cost of each binding call.
 2. **Templates:** `Option` blocks, other integer widths, generic structs, partial attributes;
    whitespace control (the trailing newline of a template is dropped, inner indentation kept).
 3. **Routing:** several failure types per route; enum parameters; file uploads as bytes with

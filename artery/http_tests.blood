@@ -6,7 +6,9 @@ test "request path, query and headers" {
     assert r.path() == "/hello/A%20B"
     assert r.query_string() == "q=fish+%26+chips&n=1"
     assert (r.query("q") ?? "") == "fish & chips" && (r.query("n") ?? "") == "1" && r.query("z") is .None
-    assert (r.header("content-type") ?? "") == "text/plain"
+    provide { artery.RequestData.Memory } {
+        assert (r.header("content-type") ?? "") == "text/plain"
+    }
     assert artery.Request.of("GET", "/").path() == "/"
 }
 

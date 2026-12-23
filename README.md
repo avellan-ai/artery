@@ -69,6 +69,10 @@ pub service chat.Room {
 // In a route: chat.Room.post(chat.Room.named("lobby"), "ada", "hi")?
 ```
 
+A request's headers stay in JavaScript until Blood reads one: `req.header("content-type")`,
+`req.cookie("sid")` and header or cookie parameters each fetch just that header. Code that calls
+`req.header` names `artery.RequestData` in its `needs` (`artery.Testing` provides it for tests).
+
 Bindings go in the app's `cloudflare.config.ts`; each is a service in `app/` named after it
 (`@derive(artery.Kv) @artery.binding("KV") pub service Counts { .. }`), and `artery build` checks
 the two agree.
@@ -78,7 +82,7 @@ the two agree.
 ```sh
 export PATH=$HOME/.blood/bin:$HOME/.local/opt/llvm-20.1.8/bin:$HOME/.volta/bin:$PATH
 blood test                       # the framework's tests and examples/notes
-sh tests/refusals/check.sh       # templates and routes that must not compile
+sh tests/refusals/check.sh       # templates and routes that must not compile (parallel; JOBS=n)
 ```
 
 `artery/` is the framework, `artery_host/` the Worker side, `js/shim.mjs` the JS host, `bin/` the

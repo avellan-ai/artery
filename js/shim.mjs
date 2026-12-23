@@ -1,6 +1,8 @@
 // The JavaScript side of an Artery Worker. It runs a Blood module built with
 // `--target wasm32-unknown-unknown --emit cdylib` that exports `artery_handle(req: [u8]) -> u32`
 // (and, from the CLI's glue, `artery_route`) and imports `env.artery_*` (artery_host/host.blood).
+// The module gets a request's method, URL and (for routes that read it) body; its headers stay
+// here, and the module asks for one when it reads it (artery_req_header, synchronous).
 // Each request gets an instance to itself; the instance goes back to a small pool afterwards.
 // Imports that wait on the Worker (KV, D1, R2, fetch) are JSPI-suspending, so a route that may
 // wait runs the export through WebAssembly.promising; one known not to wait calls it directly.
@@ -17,15 +19,17 @@ const NEEDS_JSPI = new Error("artery: this request waits on the Worker; running 
 const RETRY = Symbol("retry under JSPI");
 const EMPTY = new Uint8Array(0);
 const NO_HEADERS = [];
+const HANDLE_MAX = 0x7fffffff;
 const WARM_HEADERS = [["accept", "*/*"], ["accept-encoding", "gzip, br"], ["cf-connecting-ip", "192.0.2.1"], ["cf-ray", "0000000000000000"], ["host", "artery.invalid"], ["user-agent", "artery-warm-up"]];
 
 // The request, in artery/wire.blood's format, written straight into the instance's memory: one
 // allocation sized for the worst case (3 UTF-8 bytes per UTF-16 unit), every string encoded in
-// place. Answers [pointer, allocated size, used size]. This runs on every request, mostly in
-// isolates whose JavaScript isn't optimized yet, so it avoids small allocations.
-function writeRequest(exports, method, url, headers, body) {
+// place, then `handle`, the number the module asks for headers by. Answers [pointer, allocated
+// size, used size]. This runs on every request, mostly in isolates whose JavaScript isn't
+// optimized yet, so it avoids small allocations.
+function writeRequest(exports, method, url, headers, body, handle) {
   const hs = [];
-  let size = 16 + 3 * (method.length + url.length) + body.length;
+  let size = 20 + 3 * (method.length + url.length) + body.length;
   for (const [k, v] of headers) { hs.push(k, v); size += 8 + 3 * (k.length + v.length); }
   const p = exports.blood_alloc(size, 16) >>> 0;
   if (!p) throw new Error("blood_alloc failed");
@@ -44,6 +48,7 @@ function writeRequest(exports, method, url, headers, body) {
   for (let i = 0; i < hs.length; i++) str(hs[i]);
   view.setUint32(at, body.length, true); at += 4;
   if (body.length) { bytes.set(body, at); at += body.length; }
+  view.setUint32(at, handle, true); at += 4;
   return [p, size, at];
 }
 
@@ -205,7 +210,7 @@ export function blood(module, options = {}) {
   const reuse = options.pool !== false;
 
   function instantiate() {
-    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, given: "", object: null, reply: null };
+    const ctx = { env: null, exec: null, pending: null, out: null, warming: false, sync: false, io: 0, req: null, reqId: 0, object: null, reply: null };
     let inst;
     // An import that waits on the Worker. Under a sync run (no JSPI) it refuses before doing
     // anything, so the request can be run again under JSPI without having started any I/O.
@@ -228,6 +233,9 @@ export function blood(module, options = {}) {
       const b = ctx.env?.[name];
       return b && typeof b.head === "function" && typeof b.put === "function" ? b : null;
     };
+    // The request being served, if `h` is its handle: a Request kept from an earlier request
+    // (the instance serves many) finds nothing.
+    const current = (h) => (ctx.reqId !== 0 && (h >>> 0) === ctx.reqId ? ctx.req : null);
     const failR2 = (name, err) => { hold(err ? String(err) : `no R2 bucket bound as ${name}`); return -2; };
     const imports = { env: {
       artery_kv_get: io(async (bp, bn, kp, kn) => {
@@ -374,7 +382,21 @@ export function blood(module, options = {}) {
         ctx.out = { status, headers, r2, ws, body: n ? new Uint8Array(buf).slice(bp >>> 0, (bp >>> 0) + n) : null };
       },
       artery_log: (level, p, n) => { if (!ctx.warming) (level ? console.error : console.log)(text(p, n)); },
-      artery_give: (p, n) => { ctx.given = text(p, n); },
+      artery_req_header: (h, np, nn) => {
+        const r = current(h);
+        if (!r) return -1;
+        try {
+          const v = r.headers.get(text(np, nn));
+          return v === null ? -1 : hold(v);
+        } catch { return -1; }
+      },
+      artery_req_headers: (h) => {
+        const r = current(h);
+        if (!r) return -1;
+        let lines = "";
+        for (const [k, v] of r.headers) lines += `${k}: ${v}\n`;
+        return hold(lines);
+      },
       // A call to a Durable Object, through its binding (or ctx.exports): RPC to the class's
       // artery() method, which answers [ok, JSON text or reason].
       artery_do_call: io(async (bp, bn, np, nn, ip, in_, op, on, ap, an) => {
@@ -483,7 +505,6 @@ export function blood(module, options = {}) {
     inst = new WebAssembly.Instance(module, imports);
     inst.exports.__wasm_call_ctors?.();
     const ex = inst.exports;
-    if (needs === null) needs = readNeeds(ex, ctx);
     return {
       inst, ctx, handle: WebAssembly.promising(ex.artery_handle), sync: ex.artery_handle, route: ex.artery_route ?? null,
       object: ex.artery_object ? WebAssembly.promising(ex.artery_object) : null,
@@ -515,23 +536,9 @@ export function blood(module, options = {}) {
     return typeof st === "string" ? st : st.storage;
   }
 
-  // What each route reads beyond method and URL when it doesn't take the whole request, from
-  // the module's artery_needs (the Routes derive's route_needs): route number -> { headers:
-  // names, body: bool }. Read once, from the first instance.
-  let needs = null;
-  function readNeeds(ex, ctx) {
-    const out = new Map();
-    if (typeof ex.artery_needs !== "function") return out;
-    ctx.given = "";
-    ex.artery_needs();
-    for (const line of ctx.given.split("\n")) {
-      const [n, body, names] = line.split(" ");
-      if (!n) continue;
-      out.set(Number(n), { body: body === "b", headers: names ? names.split(",") : NO_HEADERS });
-    }
-    ctx.given = "";
-    return out;
-  }
+  // Each request served gets a handle, the number its artery.Request looks headers up by.
+  let lastHandle = 0;
+  const nextHandle = () => (lastHandle = lastHandle >= HANDLE_MAX ? 1 : lastHandle + 1);
 
   // Blood leaves its last trap at __blood_last_trap_ptr():
   // { i32 kind, i32 expr_id, ptr fn_name_or_id, i32 fn_len } (pkg/ui/web/js/trap.js).
@@ -561,42 +568,27 @@ export function blood(module, options = {}) {
     const ex = it.inst.exports;
     const ctx = it.ctx;
     const method = request.method, url = request.url;
-    let route = -1, wants = true;
+    const handle = nextHandle();
+    // No headers cross here: the module asks for the ones it reads. The body does, when the
+    // route reads it (artery_route says), or always without artery_route.
+    let route = -1, body = true;
     let p = 0, size = 0, used = 0;
     if (it.route) {
       let info;
       try {
-        [p, size, used] = writeRequest(ex, method, url, NO_HEADERS, EMPTY);
+        [p, size, used] = writeRequest(ex, method, url, NO_HEADERS, EMPTY, handle);
         info = it.route(p, used) >>> 0;
       } catch (e) {
         console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
         return new Response("Internal Server Error\n", { status: 500 });
       }
       route = info >>> 1;
-      wants = (info & 1) === 1;
-      const need = wants ? null : needs.get(route);
-      if (wants || need) {
-        ex.blood_free(p, size);
-        let headers = request.headers, body = EMPTY;
-        if (need) {
-          // Only the headers the route's parameters name (a Cloudflare request has ~18).
-          headers = [];
-          for (const name of need.headers) {
-            const v = request.headers.get(name);
-            if (v !== null) headers.push([name, v]);
-          }
-        }
-        if (wants || need.body) {
-          if (state.body === null) state.body = request.body === null ? EMPTY : new Uint8Array(await request.arrayBuffer());
-          body = state.body;
-        }
-        [p, size, used] = writeRequest(ex, method, url, headers, body);
-      }
-      wants = false;
+      body = (info & 1) === 1;
+      if (body) ex.blood_free(p, size);
     }
-    if (wants) {
+    if (body) {
       if (state.body === null) state.body = request.body === null ? EMPTY : new Uint8Array(await request.arrayBuffer());
-      [p, size, used] = writeRequest(ex, method, url, request.headers, state.body);
+      [p, size, used] = writeRequest(ex, method, url, NO_HEADERS, state.body, handle);
     }
     const runs = route > 0 ? seen.get(route) ?? 0 : 0;
     const sync = !forceJspi && route >= 0 && (route === 0 || runs >= SYNC_AFTER);
@@ -606,6 +598,8 @@ export function blood(module, options = {}) {
     ctx.pending = null;
     ctx.io = 0;
     ctx.sync = sync;
+    ctx.req = request;
+    ctx.reqId = handle;
     let ok = false;
     try {
       if (sync) it.sync(p, used);
@@ -615,6 +609,8 @@ export function blood(module, options = {}) {
     } catch (e) {
       ctx.sync = false;
       ctx.env = null;
+      ctx.req = null;
+      ctx.reqId = 0;
       // Newer V8s refuse the call themselves (SuspendError) before the import runs.
       if (sync && (e === NEEDS_JSPI || (WebAssembly.SuspendError && e instanceof WebAssembly.SuspendError))) {
         seen.set(route, NEVER_SYNC);
@@ -623,6 +619,8 @@ export function blood(module, options = {}) {
       console.error("artery: request trapped:", e?.message ?? e, trapMessage(it.inst));
     }
     ctx.sync = false;
+    ctx.req = null;
+    ctx.reqId = 0;
     if (ok && !sync && route > 0 && runs !== NEVER_SYNC) seen.set(route, ctx.io ? NEVER_SYNC : runs + 1);
     const out = ctx.out;
     ctx.env = null;
@@ -676,9 +674,11 @@ export function blood(module, options = {}) {
     const ex = it.inst.exports;
     it.ctx.warming = true;
     it.ctx.sync = true;
+    it.ctx.req = { headers: new Headers(WARM_HEADERS) };
     try {
       for (let i = 0; i < times; i++) {
-        const [p, size, used] = writeRequest(ex, "GET", "https://artery.invalid/.artery/warm-up", WARM_HEADERS, EMPTY);
+        it.ctx.reqId = nextHandle();
+        const [p, size, used] = writeRequest(ex, "GET", "https://artery.invalid/.artery/warm-up", NO_HEADERS, EMPTY, it.ctx.reqId);
         if (it.route) it.route(p, used);
         it.sync(p, used);
         ex.blood_free(p, size);
@@ -690,6 +690,8 @@ export function blood(module, options = {}) {
       }
       it.ctx.warming = false;
       it.ctx.sync = false;
+      it.ctx.req = null;
+      it.ctx.reqId = 0;
       pool.push(it);
     } catch {}
   }

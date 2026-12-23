@@ -1,6 +1,11 @@
-/// The request a Worker is given and the response it answers with, as plain data, plus
-/// path routing. Nothing here talks to the host, so a handler is tested by building a
-/// `artery.Request` and reading the `artery.Response` it returns.
+/// The request a Worker is given and the response it answers with, plus path routing. A
+/// handler is tested by building a `artery.Request` and reading the `artery.Response` it returns.
+///
+/// On the Worker the request's headers stay in JavaScript: the module gets the method, the URL
+/// and (for routes that read it) the body, and `req.header(name)` asks the shim for one header
+/// when it is called, through `artery.RequestData`. A request built in Blood (a test's, or one
+/// going out through `artery.Fetch`) keeps its headers in `headers`, and `req.header` reads
+/// those; `artery.Testing` provides `artery.RequestData` for that case.
 namespace artery
 
 /// Header names and values, in order, names matched ASCII case-insensitively.
@@ -46,8 +51,48 @@ pub struct artery.Request {
     pub method: str = "GET"
     /// The whole URL, as the Worker got it (`https://host/path?query`).
     pub url: str = "http://localhost/"
+    /// Headers set in Blood (a test's request, one going out). The Worker's own request keeps
+    /// its headers in JavaScript, so read them with `header`, `cookie` or `all_headers`.
     pub headers: artery.Headers = artery.Headers.new()
     pub body: Vec<u8> = []
+    /// Which JavaScript Request this is, on the Worker; none for a request built in Blood.
+    pub handle: artery.RequestHandle = artery.RequestHandle.none()
+}
+
+/// The shim's number for the Worker's request, which `artery.RequestData` looks headers up by.
+/// Only the request being served answers to it: once it is done (the module's instances serve
+/// many requests), a lookup by it finds nothing. Only the shim's bytes make one.
+pub struct artery.RequestHandle {
+    priv id: u64
+}
+
+/// No JavaScript Request: a request built in Blood.
+pub fn artery.RequestHandle.none() -> artery.RequestHandle {
+    artery.RequestHandle { id: 0 }
+}
+
+/// Reads the Worker's own request, which stays in JavaScript: one header when it is asked for.
+/// `artery.RequestData.Live` (in `artery.host.Worker`) asks the shim synchronously (no JSPI);
+/// `artery.RequestData.Memory` (in `artery.Testing`) knows no such request, since a test's
+/// request carries its headers itself. Code that reads a request's headers names it in `needs`.
+pub service artery.RequestData {
+    /// The first value of header `name` on request `handle`.
+    fn header(handle: u64, name: str) -> Option<str>;
+    /// Every header of request `handle`, in order.
+    fn headers(handle: u64) -> artery.Headers;
+}
+
+/// For tests: requests built in Blood hold their headers, so there is nothing more to find.
+pub layer artery.RequestData.Memory: artery.RequestData {
+    fn header(handle: u64, name: str) -> Option<str> {
+        let _ = handle
+        let _ = name
+        .None
+    }
+    fn headers(handle: u64) -> artery.Headers {
+        let _ = handle
+        artery.Headers.new()
+    }
 }
 
 /// A request for tests: `method` and `path` (with any `?query`) on http://localhost.
@@ -100,8 +145,31 @@ pub fn artery.form_param(text: str, name: str) -> Option<str> {
     .None
 }
 
-pub fn artery.Request.header(r: artery.Request, name: str) -> Option<str> {
-    r.headers.get(name)
+/// The first value of header `name` (any case): one set in Blood, else, on the Worker, the
+/// request's own, fetched from JavaScript now.
+pub fn artery.Request.header(r: artery.Request, name: str) -> Option<str> needs { artery.RequestData } {
+    if r.headers.get(name) is .Some(v) { return .Some(v) }
+    if r.handle.id == 0 { return .None }
+    artery.RequestData.header(r.handle.id, name)
+}
+
+/// Cookie `name` from the `Cookie` header, unquoted and percent-decoded.
+pub fn artery.Request.cookie(r: artery.Request, name: str) -> Option<str> needs { artery.RequestData } {
+    match r.header("cookie") {
+        .Some(h) => artery.cookie_value(h, name),
+        .None => .None,
+    }
+}
+
+/// Every header: the request's own (copied out of JavaScript on the Worker), then any set in
+/// Blood.
+pub fn artery.Request.all_headers(r: artery.Request) -> artery.Headers needs { artery.RequestData } {
+    let out: artery.Headers = if r.handle.id == 0 { artery.Headers.new() } else { artery.RequestData.headers(r.handle.id) }
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers.at(i)
+        out.add(k, v)
+    }
+    out
 }
 
 /// The body as text (invalid UTF-8 replaced).

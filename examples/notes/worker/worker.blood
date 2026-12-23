@@ -10,7 +10,7 @@ pub fn artery_handle(req: [u8]) -> u32 {
     0
 }
 
-/// Which route a request would take, before the shim hands over headers and body.
+/// Which route a request would take, and whether it reads the body (the shim reads it only then).
 @export("artery_route")
 pub fn artery_route(req: [u8]) -> u32 {
     notes.App.route_info(artery.host.request(req)).to_u32()

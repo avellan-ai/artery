@@ -248,7 +248,7 @@ Package {
         Dep { name: "${c.package}" }
     ]
     ffi: Ffi {
-        symbols: ["artery_handle", "artery_route", "artery_needs", "artery_object"]
+        symbols: ["artery_handle", "artery_route", "artery_object"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }
@@ -265,22 +265,11 @@ pub fn artery_handle(req: [u8]) -> u32 {
     0
 }
 
-/// Which route a request would take, before the shim hands over its headers and body
-/// (${c.app}.route_info). Pure: no host calls.
+/// Which route a request would take, and whether it reads the body, before the shim reads
+/// the body (${c.app}.route_info). Pure: no host calls.
 @export("artery_route")
 pub fn artery_route(req: [u8]) -> u32 {
     ${c.app}.route_info(artery.host.request(req)).to_u32()
-}
-
-/// What each route reads beyond method and URL, when it doesn't take the whole request:
-/// the headers its parameters name, and whether the body (${c.app}.route_needs). The shim asks
-/// once per isolate.
-@export("artery_needs")
-pub fn artery_needs() -> u32 {
-    provide { artery.host.Sys } {
-        artery.host.give(${c.app}.route_needs())
-    }
-    0
 }
 
 /// A call to one of the app's Durable Objects, inside it: the class's dispatch, with its own

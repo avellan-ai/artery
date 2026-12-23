@@ -64,7 +64,7 @@ pub layer artery.RtApp.Test: artery.RtApp needs { artery.RtItems } {
     fn file(rest: str) -> str { "file $rest" }
 }
 
-priv fn rt(method: str, path: str) -> artery.Response needs { artery.RtApp } {
+priv fn rt(method: str, path: str) -> artery.Response needs { artery.RtApp, artery.RequestData } {
     artery.RtApp.handle(artery.Request.of(method, path))
 }
 

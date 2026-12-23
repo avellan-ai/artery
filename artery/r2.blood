@@ -105,7 +105,7 @@ pub service artery.R2Memory {
 }
 
 /// In-memory buckets: each starts empty. ETags are a hash of the body.
-pub layer artery.R2Memory.Store: artery.R2Memory {
+pub layer artery.R2Memory.Store: artery.R2Memory needs { artery.RequestData } {
     let state: std.sync.Shared<std.sync.Mutex<Map<str, artery.Object>>> =
         std.sync.Shared.new_mutex<Map<str, artery.Object>>(Map.new())
     fn get(binding: str, key: str) -> Option<artery.Object> fails { artery.BindingError } {
@@ -199,7 +199,7 @@ pub fn artery.r2_page(infos: Vec<artery.ObjectInfo>, opts: artery.R2List) -> art
 /// What `serve` answers for `o`: 200 with the body, 304 when `If-None-Match` names its ETag,
 /// 206 for one `Range: bytes=a-b` (or `a-`, `-n`), 416 for a range past the end. HEAD gets
 /// the same headers (the shim drops bodies on HEAD).
-pub fn artery.serve_object(req: artery.Request, o: artery.Object) -> artery.Response {
+pub fn artery.serve_object(req: artery.Request, o: artery.Object) -> artery.Response needs { artery.RequestData } {
     let res: artery.Response = artery.Response { status: 200 }
     let tag: str = "\"${o.etag}\""
     res.headers.set("content-type", o.content_type)

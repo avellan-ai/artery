@@ -83,7 +83,9 @@ pub service {{PKG}}.App {
     fn upload(req: artery.Request, key: str) -> artery.Response fails { artery.BindingError }
 }
 
-pub layer {{PKG}}.App.Live: {{PKG}}.App needs { Notes, Files, artery.Vars } {
+/// `artery.RequestData` is for `req.header(..)` in `upload`: on the Worker a request's headers stay
+/// in JavaScript until one is read.
+pub layer {{PKG}}.App.Live: {{PKG}}.App needs { Notes, Files, artery.Vars, artery.RequestData } {
     fn home() -> artery.Response fails { artery.BindingError } {
         let greeting: str = artery.Vars.get("GREETING") ?? "Hello"
         let visits: u64 = (std.num.parse_u64(Notes.get("visits")? ?? "0") ?? 0) + 1

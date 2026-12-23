@@ -145,7 +145,7 @@ priv fn media_type(content_type: str) -> str {
 /// (also a body without a content type) or `multipart/form-data`, whose parts are taken as
 /// text (a file part's value is its contents, invalid UTF-8 replaced). Fails for any other
 /// content type.
-pub fn artery.form_fields(req: artery.Request) -> Vec<(str, str)> fails { artery.BadInput } {
+pub fn artery.form_fields(req: artery.Request) -> Vec<(str, str)> needs { artery.RequestData } fails { artery.BadInput } {
     let ct: str = req.header("content-type") ?? ""
     let mt: str = media_type(ct)
     let text: str = req.text()
@@ -222,8 +222,10 @@ priv fn kind_words(kind: u8) -> str {
     else { "true or false" }
 }
 
-/// Reads the parameters `spec` names from `req` (see the namespace doc).
-pub fn artery.inputs(req: artery.Request, spec: str) -> artery.Inputs {
+/// Reads the parameters `spec` names from `req` (see the namespace doc). Headers and cookies
+/// are looked up one by one (on the Worker, each a call to the shim); the query comes from the
+/// URL the module already has.
+pub fn artery.inputs(req: artery.Request, spec: str) -> artery.Inputs needs { artery.RequestData } {
     let values: Vec<Vec<str>> = []
     let query: str = ""
     let query_read: bool = false
@@ -254,9 +256,7 @@ pub fn artery.inputs(req: artery.Request, spec: str) -> artery.Inputs {
         } else if src == 'h' {
             if req.header(name) is .Some(v) { got.push(v) }
         } else {
-            if req.header("cookie") is .Some(h) {
-                if artery.cookie_value(h, name) is .Some(v) { got.push(v) }
-            }
+            if req.cookie(name) is .Some(v) { got.push(v) }
         }
         if bad is .None {
             if got.len() == 0 && count == '1' && kind != 'b' {
@@ -320,7 +320,7 @@ pub fn artery.Inputs.bools(i: artery.Inputs, at: u64) -> Vec<bool> {
 
 /// The body as JSON, decoded into `T` (a `@derive(std.Json)` type), for a
 /// `@artery.from(json)` parameter.
-pub fn artery.json_body<T: std.Json>(req: artery.Request) -> T fails { artery.BadInput } {
+pub fn artery.json_body<T: std.Json>(req: artery.Request) -> T needs { artery.RequestData } fails { artery.BadInput } {
     let ct: str = media_type(req.header("content-type") ?? "")
     if ct != "" && ct != "application/json" && !ct.ends_with("+json") {
         fail artery.BadInput { status: 415, message: "expected a JSON body (application/json), got $ct" }

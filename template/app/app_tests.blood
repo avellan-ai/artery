@@ -1,6 +1,6 @@
 namespace {{PKG}}
 
-priv fn get(path: str) -> artery.Response needs { {{PKG}}.App } {
+priv fn get(path: str) -> artery.Response needs { {{PKG}}.App, artery.RequestData } {
     {{PKG}}.App.handle(artery.Request.of("GET", path))
 }
 

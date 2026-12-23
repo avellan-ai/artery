@@ -1,7 +1,10 @@
 /// How a request crosses from the Worker's JavaScript into the module: one byte block of
 /// length-prefixed fields, all lengths little-endian u32.
 ///
-///     method, url, header count, (name, value)*, body
+///     method, url, header count, (name, value)*, body[, handle]
+///
+/// The shim sends no headers for the Worker's own request, only its handle (a u32 at the end),
+/// and the module asks for headers through `artery.RequestData`.
 ///
 /// Response headers go back as `name: value\n` lines (`artery.Headers` refuses line breaks).
 namespace artery
@@ -36,7 +39,9 @@ pub fn artery.decode_request(b: [u8]) -> artery.Request fails { std.Malformed } 
     let n: u64 = read_u32(b, mut at)?
     if at + n > b.len() { fail std.Malformed { at } }
     let body: Vec<u8> = b[at..at + n].to_vec()
-    artery.Request { method, url, headers, body }
+    at += n
+    let id: u64 = if at + 4 <= b.len() { read_u32(b, mut at)? } else { 0 }
+    artery.Request { method, url, headers, body, handle: artery.RequestHandle { id } }
 }
 
 priv fn put_str(mut out: std.bytes.Bytes, s: [u8]) {

@@ -23,8 +23,11 @@ pub extern service artery.host.Sys {
     fn r2_list(binding: [u8], prefix: [u8], cursor: [u8], delimiter: [u8], limit: u32) -> i32 = "artery_r2_list";
     fn respond(status: u32, headers: [u8], body: [u8]) = "artery_respond";
     fn log(level: u32, line: [u8]) = "artery_log";
-    /// Hands the shim a piece of text it asked for (the route table of `artery_needs`).
-    fn give(text: [u8]) = "artery_give";
+    /// The Worker's own request, which stays in JavaScript: header `name` of request `handle`
+    /// (-1 when it has none, or `handle` isn't the request being served), and every header as
+    /// `name: value\n` lines. Synchronous: no JSPI.
+    fn req_header(handle: u32, name: [u8]) -> i32 = "artery_req_header";
+    fn req_headers(handle: u32) -> i32 = "artery_req_headers";
     /// A call to a Durable Object (JSPI: waits for its answer).
     fn do_call(binding: [u8], name: [u8], id: [u8], op: [u8], args: [u8]) -> i32 = "artery_do_call";
     /// The Durable Object's own storage; `who` is "binding\nname\nid", checked against the object
@@ -123,9 +126,31 @@ pub layer artery.D1Host.Live: artery.D1Host needs { artery.host.Sys } {
     }
 }
 
-pub layer artery.Fetch.Live: artery.Fetch needs { artery.host.Sys } {
+pub layer artery.RequestData.Live: artery.RequestData needs { artery.host.Sys } {
+    fn header(handle: u64, name: str) -> Option<str> {
+        if handle > 4294967295 { return .None }
+        let n: i32 = artery.host.Sys.req_header(handle.to_u32(), name)
+        if n < 0 { return .None }
+        .Some(taken(n))
+    }
+    fn headers(handle: u64) -> artery.Headers {
+        let h: artery.Headers = artery.Headers.new()
+        if handle > 4294967295 { return h }
+        let n: i32 = artery.host.Sys.req_headers(handle.to_u32())
+        if n <= 0 { return h }
+        for line in taken(n).split("\n") {
+            let i: u64 = line.find(": ") ?? line.len()
+            if i > 0 && i < line.len() { h.add(line[0..i].clone(), line[i + 2..].clone()) }
+        }
+        h
+    }
+}
+
+pub layer artery.Fetch.Live: artery.Fetch needs { artery.host.Sys, artery.RequestData } {
     fn send(req: artery.Request) -> artery.Response fails { artery.BindingError } {
-        let n: i32 = artery.host.Sys.fetch(artery.encode_request(req).view_of())
+        // The Worker's own request (passed on, say) brings its headers out of JavaScript.
+        let out: artery.Request = artery.Request { method: req.method.clone(), url: req.url.clone(), headers: req.all_headers(), body: req.body.clone() }
+        let n: i32 = artery.host.Sys.fetch(artery.encode_request(out).view_of())
         if n < 0 { fail failed("fetch", n) }
         let bytes: Vec<u8> = taken_bytes(n)
         try { artery.decode_response(bytes)? } catch { std.Malformed { .. } => fail malformed("fetch") }
@@ -293,9 +318,10 @@ pub fn artery.host.object_fail(e: artery.BindingError) needs { artery.host.Sys }
 /// The Worker's host layers, for the module's entry. The app's own binding services' `.Live`
 /// layers sit beside it: `provide { artery.host.Worker, my.Notes.Live, my.App.Live }` (the
 /// generated entry writes this).
-pub bundle artery.host.Worker = { artery.host.Sys, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
+pub bundle artery.host.Worker = { artery.host.Sys, artery.RequestData.Live, artery.KvHost.Live, artery.R2Host.Live, artery.D1Host.Live, artery.Vars.Live, artery.Fetch.Live, artery.ObjectHost.Live, artery.Storage.Live, artery.Sockets.Live }
 
-/// The request the shim passed to the export.
+/// The request the shim passed to the export: method, URL, the body when the route reads it,
+/// and the handle `req.header` looks headers up by.
 pub fn artery.host.request(bytes: [u8]) -> artery.Request {
     artery.decode_request(bytes) ?? artery.Request { method: "GET", url: "http://invalid/" }
 }
@@ -304,12 +330,6 @@ pub fn artery.host.request(bytes: [u8]) -> artery.Request {
 pub fn artery.host.respond(res: artery.Response) needs { artery.host.Sys } {
     if res.log.len() > 0 { artery.host.Sys.log(1, res.log) }
     artery.host.Sys.respond(res.status.to_u32(), artery.encode_headers(res.headers), res.body.view_of())
-}
-
-/// Hands the shim what each route reads beyond method and URL (`{App}.route_needs()`), for the
-/// generated `artery_needs` export.
-pub fn artery.host.give(text: str) needs { artery.host.Sys } {
-    artery.host.Sys.give(text)
 }
 
 /// A line in the Worker's log.

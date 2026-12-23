@@ -49,7 +49,7 @@ pub layer artery.InApp.Test: artery.InApp {
     fn both(req: artery.Request, k: i64) -> str { "${req.method} $k" }
 }
 
-priv fn inr(method: str, path: str) -> artery.Response needs { artery.InApp } {
+priv fn inr(method: str, path: str) -> artery.Response needs { artery.InApp, artery.RequestData } {
     artery.InApp.handle(artery.Request.of(method, path))
 }
 
@@ -60,7 +60,7 @@ priv fn with_header(r: artery.Request, name: str, value: str) -> artery.Request 
 }
 
 test "query parameters: required, optional, typed, repeated, bool flags" {
-    provide { artery.InApp.Test } {
+    provide { artery.RequestData.Memory, artery.InApp.Test } {
         assert inr("GET", "/search?q=fish+%26+chips").text_body() == "q=fish & chips page=1 lang=-"
         assert inr("GET", "/search?page=3&q=x").text_body() == "q=x page=3 lang=-"
         assert inr("GET", "/search?q=").text_body() == "q= page=1 lang=-"
@@ -79,7 +79,7 @@ test "query parameters: required, optional, typed, repeated, bool flags" {
 }
 
 test "header and cookie parameters" {
-    provide { artery.InApp.Test } {
+    provide { artery.RequestData.Memory, artery.InApp.Test } {
         let r = with_header(artery.Request.of("GET", "/search?q=a"), "Accept-Language", "fr-CA")
         assert artery.InApp.handle(r).text_body() == "q=a page=1 lang=fr-CA"
         let me = with_header(artery.Request.of("GET", "/me/7?v=1"), "cookie", "theme=dark; sid=\"tok%209\"")
@@ -93,7 +93,7 @@ test "header and cookie parameters" {
 }
 
 test "form bodies: urlencoded and multipart" {
-    provide { artery.InApp.Test } {
+    provide { artery.RequestData.Memory, artery.InApp.Test } {
         let post = artery.Request { method: "POST", url: "http://localhost/notes", body: b"title=Hi+there&body=a%3Db" }
         let a = artery.InApp.handle(with_header(post, "content-type", "application/x-www-form-urlencoded"))
         assert a.status == 201 && a.text_body() == "Hi there|a=b"
@@ -113,7 +113,7 @@ test "form bodies: urlencoded and multipart" {
 }
 
 test "JSON bodies" {
-    provide { artery.InApp.Test } {
+    provide { artery.RequestData.Memory, artery.InApp.Test } {
         let post = artery.Request { method: "POST", url: "http://localhost/json", body: b"{\"title\":\"Fish\",\"stars\":4}" }
         assert artery.InApp.handle(with_header(post, "content-type", "application/json")).text_body() == "Fish: 4 (-)"
         let traced = with_header(post, "x-trace", "abc")
@@ -129,15 +129,56 @@ test "JSON bodies" {
 }
 
 test "the request and a parameter together" {
-    provide { artery.InApp.Test } {
+    provide { artery.RequestData.Memory, artery.InApp.Test } {
         assert inr("PUT", "/both?k=-2").text_body() == "PUT -2"
     }
 }
 
-test "route_needs lists what the shim hands each route" {
-    assert artery.InApp.route_needs() == "1 - accept-language\n3 b content-type\n4 - cookie,x-tenant\n5 b content-type,x-trace"
-    assert artery.InApp.route_info(artery.Request.of("PUT", "/both")) == 13
+test "route_info says which routes read the body" {
     assert artery.InApp.route_info(artery.Request.of("GET", "/search")) == 2
+    assert artery.InApp.route_info(artery.Request.of("POST", "/notes")) == 7
+    assert artery.InApp.route_info(artery.Request.of("GET", "/me/1")) == 8
+    assert artery.InApp.route_info(artery.Request.of("POST", "/json")) == 11
+    assert artery.InApp.route_info(artery.Request.of("PUT", "/both")) == 13
+}
+
+/// Stands in for the shim: request 7 is the one being served, and has these headers.
+pub layer artery.InData.Fake: artery.RequestData {
+    fn header(handle: u64, name: str) -> Option<str> {
+        if handle != 7 { return .None }
+        let n: str = artery.header_param_name(name)
+        if n == "x-tenant" { return .Some("acme") }
+        if n == "cookie" { return .Some("sid=s1; theme=dark") }
+        .None
+    }
+    fn headers(handle: u64) -> artery.Headers {
+        let h: artery.Headers = artery.Headers.new()
+        if handle == 7 { h.add("x-tenant", "acme"); h.add("cookie", "sid=s1; theme=dark") }
+        h
+    }
+}
+
+/// The Worker's request as the shim writes it: method, URL, no headers, empty body, `handle`.
+priv fn shim_request(method: str, url: str, handle: u32) -> artery.Request {
+    let b: std.bytes.Bytes = artery.encode_request(artery.Request { method: method.clone(), url: url.clone() })
+    b.push_u32_le(handle)
+    artery.decode_request(b.view_of()) ?? artery.Request {}
+}
+
+test "the Worker's request reads headers through artery.RequestData, only for its own handle" {
+    provide { artery.InData.Fake, artery.InApp.Test } {
+        let live = shim_request("GET", "https://x.test/me/3?v=1", 7u32)
+        assert live.headers.len() == 0
+        assert live.header("X-Tenant") == .Some("acme") && live.cookie("theme") == .Some("dark")
+        assert live.all_headers().len() == 2
+        assert artery.InApp.handle(live).text_body() == "3 s1 acme true"
+        let stale = shim_request("GET", "https://x.test/me/3", 6u32)
+        assert stale.header("x-tenant") is .None
+        assert artery.InApp.handle(stale).status == 400
+        let built = artery.Request.of("GET", "/me/3")
+        built.headers.set("x-tenant", "mine")
+        assert built.header("x-tenant") == .Some("mine") && built.cookie("sid") is .None
+    }
 }
 
 test "cookie values and header names" {

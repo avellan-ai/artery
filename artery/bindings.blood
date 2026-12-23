@@ -66,7 +66,7 @@ pub layer artery.Vars.Memory: artery.Vars, artery.VarsControl {
 
 /// What every binding's `.Memory` layer keeps its data in, plus the variables and fetch fakes:
 /// `provide { artery.Testing, Notes.Memory, my.App.Live } { .. }`.
-pub bundle artery.Testing = { artery.KvMemory.Store, artery.R2Memory.Store, artery.D1Memory.Fake, artery.Vars.Memory, artery.Fetch.Fake, artery.Storage.Memory, artery.Sockets.Memory }
+pub bundle artery.Testing = { artery.RequestData.Memory, artery.KvMemory.Store, artery.R2Memory.Store, artery.D1Memory.Fake, artery.Vars.Memory, artery.Fetch.Fake, artery.Storage.Memory, artery.Sockets.Memory }
 
 // --- The binding derives (artery.Kv, artery.R2, artery.D1 share this; artery.DurableObject reuses parts) -------------------------------
 

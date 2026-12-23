@@ -15,7 +15,8 @@
 ///
 ///     pub layer notes.App.Live: notes.App needs { Notes } { .. }
 ///
-/// It writes `fn notes.App.handle(req: artery.Request) -> artery.Response needs { notes.App }`, which
+/// It writes `fn notes.App.handle(req: artery.Request) -> artery.Response needs { notes.App }` (and
+/// `artery.RequestData` when a route has query, form, header, cookie or JSON parameters), which
 /// tries the routes in order: method (HEAD runs GET routes), then path, then typed path
 /// parameters (`/notes/abc` does not match `{id}` as a `u64`). No match is a 404, or a 405 with
 /// `Allow` when the path is there under other methods. Once a route matches, a missing or
@@ -56,10 +57,10 @@ pub trait delete {}
 @deriver(
     artery.derive_routes,
     attr_owner: artery.from,
-    outputs: ["fn {T}.handle", "fn {T}.route_info", "fn {T}.route_needs"],
+    outputs: ["fn {T}.handle", "fn {T}.route_info"],
     uses: [
         artery.get, artery.post, artery.put, artery.patch, artery.delete,
-        artery.Request, artery.Response, artery.SafeHtml, artery.Params,
+        artery.Request, artery.RequestData, artery.Response, artery.SafeHtml, artery.Params,
         artery.route_hit, artery.route_params, artery.unmatched,
         artery.Params.get, artery.Params.is_u64, artery.Params.u64, artery.Params.is_i64, artery.Params.i64,
         artery.fail_response, artery.reply_html, artery.reply_text, artery.reply_template,
@@ -106,14 +107,14 @@ priv struct RoutePlan {
     fails: Vec<std.meta.Def>
     /// One line per query/form/header/cookie argument, for `artery.inputs`.
     spec: Vec<str>
-    /// What the shim must hand over for it: header names, and whether the body.
-    headers: Vec<str>
+    /// Whether it reads the body (form fields or JSON), which the shim then hands over.
     body: bool
 }
 
 priv struct RUses {
     methods: Vec<(std.meta.Def, str)>
     request: std.meta.Def
+    request_data: std.meta.Def
     response: std.meta.Def
     safe_html: std.meta.Def
     params: std.meta.Def
@@ -159,6 +160,7 @@ priv fn load_uses(s: std.meta.Schema) -> RUses fails { std.meta.Refused } {
             (std.meta.declared_use(s, "artery.delete")?, "DELETE"),
         ],
         request: std.meta.declared_use(s, "artery.Request")?,
+        request_data: std.meta.declared_use(s, "artery.RequestData")?,
         response: std.meta.declared_use(s, "artery.Response")?,
         safe_html: std.meta.declared_use(s, "artery.SafeHtml")?,
         params: std.meta.declared_use(s, "artery.Params")?,
@@ -318,7 +320,7 @@ priv fn sourced_type(s: std.meta.Schema, ty: std.meta.Ty) -> Option<(Count, ArgK
 
 priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan fails { std.meta.Refused } {
     let name: str = op.sig.name.clone()
-    if name == "handle" || name == "route_info" || name == "route_needs" { fail rrefuse(name, "an operation named `$name` would collide with the generated dispatcher") }
+    if name == "handle" || name == "route_info" { fail rrefuse(name, "an operation named `$name` would collide with the generated dispatcher") }
     let method: str = ""
     let pattern: str = ""
     for a in op.attrs {
@@ -340,7 +342,6 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
     }
     let args: Vec<RouteArg> = []
     let spec: Vec<str> = []
-    let headers: Vec<str> = []
     let body: bool = false
     let body_by: str = ""
     let body_json: bool = false
@@ -373,7 +374,6 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
             body = true
             body_json = true
             body_by = p.name.clone()
-            if !headers.contains("content-type") { headers.push("content-type") }
             args.push(RouteArg { name: p.name.clone(), src, kind: ArgKind.Json, count: Count.One, key: "", at: 0, ty: unview(s, p.ty), convention: p.convention })
             continue
         }
@@ -398,10 +398,7 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
             if body_json { fail rrefuse(name, "`$name` reads its body twice (`$body_by` and `${p.name}`): a route takes one @artery.from(json) parameter, or form fields") }
             body = true
             body_by = p.name.clone()
-            if !headers.contains("content-type") { headers.push("content-type") }
         }
-        if src == Src.Header && !headers.contains(key) { headers.push(key.clone()) }
-        if src == Src.Cookie && !headers.contains("cookie") { headers.push("cookie") }
         let c: str = match count { Count.One => "1", Count.Opt => "?", Count.Many => "*" }
         let at: u64 = spec.len()
         spec.push("${src_char(src)}${kind_char(kind)}$c$key")
@@ -421,7 +418,7 @@ priv fn plan_op(s: std.meta.Schema, u: RUses, op: std.meta.OpSig) -> RoutePlan f
     if !ok_ret {
         fail rrefuse(name, "`$name` returns a type routes cannot answer with: return artery.Response, artery.SafeHtml, a template or str")
     }
-    RoutePlan { op: name, method, pattern, args, ret: op.sig.return_type, fails: op.sig.fails.clone(), spec, headers, body }
+    RoutePlan { op: name, method, pattern, args, ret: op.sig.return_type, fails: op.sig.fails.clone(), spec, body }
 }
 
 priv fn lit(mut b: std.meta.Builder, v: str) -> std.meta.Expr {
@@ -615,28 +612,31 @@ priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let tbl: std.meta.Expr = lit(mut b, std.text.join(table, "\n"))
     let tail: std.meta.Expr = call(mut b, u.unmatched, [], [std.meta.read_arg(req), std.meta.read_arg(tbl)])
     let body: std.meta.Expr = std.meta.block_tail(mut b, stmts, tail)
+    // Parameters from the query, form, headers, cookies or JSON are read through
+    // artery.inputs / artery.json_body, which ask artery.RequestData for headers.
+    let handle_needs: Vec<std.meta.Ty> = [target_ty]
+    let reads_inputs: bool = false
+    for rp in plans { if rp.spec.len() > 0 || rp.body { reads_inputs = true } }
+    if reads_inputs { handle_needs.push(std.meta.named_ty(mut b, u.request_data)) }
     let handle = std.meta.Item.Fn {
         name: "${info.name}.handle",
         params: [std.meta.ParamSig { name: "req", ty: req_ty, convention: std.meta.Convention.Read, attrs: [], refined: .None }],
         return_type: resp_ty,
-        needs: [target_ty],
+        needs: handle_needs,
         overflow: std.meta.OverflowMode.Default,
         body,
     }
     // route_info: which route `req` would take (its 1-based number, shifted left one), plus 1 when
-    // that operation takes the artery.Request; 0 when none would. The Worker's shim asks first,
-    // so it hands the module headers and body only when a route can see them.
+    // that operation reads the body (takes the artery.Request, or form or JSON parameters); 0
+    // when none would. The Worker's shim asks first, so it reads the body only for those.
+    // Headers never cross up front: `req.header` and header/cookie parameters ask for them.
     let istmts: Vec<std.meta.Expr> = []
-    let needs: Vec<str> = []
     let n: u64 = 0
     for rp in plans {
         n += 1
-        let takes: u64 = 0
-        for a in rp.args { if a.src == Src.Req { takes = 1 } }
-        if takes == 0 && (rp.headers.len() > 0 || rp.body) {
-            needs.push("$n ${if rp.body { "b" } else { "-" }} ${std.text.join(rp.headers, ",")}")
-        }
-        istmts.push(emit_info(mut b, u, params_ty, rp, (n << 1) | takes))
+        let reads: u64 = if rp.body { 1 } else { 0 }
+        for a in rp.args { if a.src == Src.Req { reads = 1 } }
+        istmts.push(emit_info(mut b, u, params_ty, rp, (n << 1) | reads))
     }
     let zero: std.meta.Expr = std.meta.u64_lit(mut b, 0)
     let ibody: std.meta.Expr = std.meta.block_tail(mut b, istmts, zero)
@@ -650,20 +650,7 @@ priv fn build_routes(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         overflow: std.meta.OverflowMode.Default,
         body: ibody,
     }
-    // route_needs: for routes that don't take the request but read headers or the body, one
-    // line each, `<route> <b if the body, else -> <header names, comma-separated>`. The shim
-    // reads it once and hands such a route only those.
-    let ntext: std.meta.Expr = lit(mut b, std.text.join(needs, "\n"))
-    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
-    let needs_fn = std.meta.Item.Fn {
-        name: "${info.name}.route_needs",
-        params: [],
-        return_type: str_ty,
-        needs: [],
-        overflow: std.meta.OverflowMode.Default,
-        body: ntext,
-    }
-    std.meta.items(b, [handle, info_fn, needs_fn])
+    std.meta.items(b, [handle, info_fn])
 }
 
 @budget(max_steps: 5000000)

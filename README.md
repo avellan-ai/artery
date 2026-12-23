@@ -76,6 +76,19 @@ pub service chat.Room {
 // In a route: chat.Room.post(chat.Room.named("lobby"), "ada", "hi")?
 ```
 
+A route can answer piece by piece, and read another server's answer while it arrives. When the
+visitor leaves, the route's next write fails and the fetch stops. See `examples/flow`.
+
+```blood
+let answer: artery.Incoming = artery.Fetch.open(artery.Request { url })?
+artery.stream(content_type: "text/plain") { out =>
+    while answer.next()? is .Some(piece) { out.write(piece)? }
+}?
+```
+
+`artery.events` does the same for server-sent events, and `answer.pass_on()?` hands the answer on
+as it is.
+
 A request's headers stay in JavaScript until Blood reads one: `req.header("content-type")`,
 `req.cookie("sid")` and header or cookie parameters each fetch just that header. Code that calls
 `req.header` names `artery.RequestData` in its `needs` (`artery.Testing` provides it for tests).

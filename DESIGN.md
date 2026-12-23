@@ -20,12 +20,13 @@ and run on homelab2, and a throwaway copy was measured on Cloudflare and then de
 | Lazy request headers: `req.header` / `req.cookie` / header and cookie parameters ask the shim for one header when read (`artery.RequestData`) | ✅ | `artery/http.blood`, `artery_host/host.blood` |
 | Bindings as services: `artery.Kv`, `artery.D1`, `artery.R2`, `artery.Fetch`, `artery.Vars` | ✅ | `artery/bindings.blood`, `artery/d1.blood`, `artery/r2.blood`, `artery/fetch.blood` |
 | Test layers for every binding, bundled as `artery.Testing` | ✅ | same files |
-| Durable Objects: `@derive(artery.DurableObject)` services, typed stubs, storage (KV, SQL), alarms, hibernatable WebSockets, test layers | ✅ | `artery/objects.blood`, `examples/chat` |
+| Durable Objects: `@derive(artery.DurableObject)` services, typed stubs, storage (KV, SQL), alarms, hibernatable WebSockets (text and binary), test layers | ✅ | `artery/objects.blood`, `examples/chat` |
+| Streaming: `artery.stream`, `artery.events` (server-sent events), a fetched body read in pieces or passed on | ✅ locally, not yet on Cloudflare | `artery/stream.blood`, `artery/fetch.blood`, `examples/flow` |
 | Worker host: wasm32 cdylib + JS shim, JSPI for every binding call | ✅ | `artery_host/host.blood`, `js/shim.mjs` |
 | CLI: `artery new / build / test / dev / deploy` | ✅ | `bin/artery.mjs`, `template/` |
 | Runs under `cf dev` (local workerd) with KV, D1, R2 simulated and real outgoing fetch | ✅ | `examples/bench` |
 | Deployed and measured on Cloudflare, against a plain-JS twin | ✅ | below, "Measured on Cloudflare" |
-| 52 native tests, 42 compile-fail fixtures (run in parallel) | ✅ | `blood test`, `sh tests/refusals/check.sh` |
+| 64 native tests, 48 compile-fail fixtures (run in parallel) | ✅ | `blood test`, `sh tests/refusals/check.sh` |
 
 ## An app
 
@@ -346,7 +347,7 @@ Outgoing fetch and variables stay single services:
 
 | Service | Operations | Test layer |
 |---|---|---|
-| `artery.Fetch` | `send(artery.Request) -> artery.Response` (and `artery.fetch_url(url)`) | `artery.Fetch.Fake` + `artery.FetchControl.reply(url, res)` / `.sent()` |
+| `artery.Fetch` | `send(artery.Request) -> artery.Response` (and `artery.fetch_url(url)`); piece by piece, see "Streaming" | `artery.Fetch.Fake` + `artery.FetchControl.reply(url, res)` / `.sent()` |
 | `artery.Vars` | `get(name) -> Option<str>` | `artery.Vars.Memory` + `artery.VarsControl.set` |
 
 All fail with `artery.BindingError { binding, reason }`. `artery.Value` is `Null | Int | Real | Text |
@@ -396,14 +397,15 @@ let n = chat.Room.post(chat.Room.named(name), "ada", "hi")?
 
 What the derive makes, beside checking each operation (first parameter `artery.Durable`, no `mut`
 parameters, `fails { artery.BindingError }` exactly, the shapes of the reserved operations below,
-no `named`/`id`/`dispatch`):
+no `named`/`id`/`dispatch`/`dispatch_bytes`):
 
 - `chat.Room.named(name)` and `chat.Room.id(hex)`: the `artery.Durable` for an object.
 - `chat.Room.Stub`, a layer for `chat.Room` that sends each call to the object: arguments as
   `std.Json` texts, one per line, the result as JSON back. So every argument and result type must
   derive `std.Json` (unit results are none).
 - `chat.Room.dispatch(obj, op, args)`, which the object's entry calls: decodes, calls the
-  service (the app's own layer, provided there), encodes.
+  service (the app's own layer, provided there), encodes. `chat.Room.dispatch_bytes(obj, socket,
+  data)` does the same for a binary WebSocket message, whose bytes cross as they are.
 
 The CLI does the rest. For each class it finds (`@derive(artery.DurableObject)` in `app/`) the
 generated entry provides `chat.Room.Stub` to the routes, and the `artery_object` export provides
@@ -427,7 +429,7 @@ Inside the object:
 | Service | Operations (all take the object first) | Test layer |
 |---|---|---|
 | `artery.Storage` | `get(key) -> Option<str>`, `put`, `delete -> bool`, `list(artery.StorageList { prefix, start, limit }) -> Vec<artery.Stored>`, `sql(query, params) -> Vec<artery.Row>`, `exec(..) -> artery.D1Run`, `set_alarm(at_ms)`, `set_alarm_in(delay_ms)`, `alarm_at() -> Option<u64>`, `cancel_alarm()` | `artery.Storage.Memory` + `artery.StorageControl.answer_sql / sql_log / alarm_of` |
-| `artery.Sockets` | `send(socket, text)`, `sockets() -> Vec<artery.Socket>`, `close(socket, code, reason)`; `room.broadcast(text)` | `artery.Sockets.Memory` + `artery.SocketsControl.open(obj) / sent(socket) / is_open` |
+| `artery.Sockets` | `send(socket, text)`, `send_bytes(socket, data)`, `sockets() -> Vec<artery.Socket>`, `close(socket, code, reason)`; `room.broadcast(text)`, `room.broadcast_bytes(data)` | `artery.Sockets.Memory` + `artery.SocketsControl.open(obj) / sent(socket) / sent_bytes(socket) / is_open` |
 
 Each is also a method on `artery.Durable` (`room.get("k")?`, `room.sql(..)?`, `room.send(s, "hi")?`).
 Both test layers are in `artery.Testing`. The memory storage keeps key-value pairs per object and
@@ -436,15 +438,16 @@ reads back as 30000.
 
 Reserved operations, run by the runtime rather than through the stub (the stub refuses them):
 `alarm(obj)` when an alarm fires (a failure throws, so Cloudflare retries it), and for WebSockets
-`on_connect(obj, socket)`, `on_message(obj, socket, text: str)`,
+`on_connect(obj, socket)`, `on_message(obj, socket, text: str)`, `on_bytes(obj, socket, data: [u8])`,
 `on_close(obj, socket, code: u64, reason: str)`. A class declares only the ones it wants.
 
 WebSockets: a Worker route answers `artery.websocket(chat.Room.named(name))`, a marker response;
 the shim checks the request is an upgrade (else 426) and hands it to the object's `fetch()`,
 which accepts the socket with Cloudflare's hibernation API (`ctx.acceptWebSocket(server, [id])`,
 the object's name in the socket's attachment) and answers 101. Messages and closes come back as
-`webSocketMessage` / `webSocketClose` and run the operations. Binary messages are decoded as
-UTF-8 text.
+`webSocketMessage` / `webSocketClose` and run the operations. A binary message runs
+`on_bytes`; for a class without one it is read as UTF-8 and runs `on_message` (the shim learns
+which from the class's first answer).
 
 How it maps onto the runtime:
 
@@ -475,8 +478,103 @@ Limits now: no `newUniqueId` (only `named` and `id(hex)`); no in-memory state be
 operation calling another object of its own class reaches its own layer, not the stub: wrap the
 call in `provide { chat.Room.Stub } { .. }` and add `artery.ObjectHost` to the layer's `needs`
 (checked under `artery dev`); other classes' stubs are provided already; one failure type per operation;
-`list` and SQL results are read whole; no WebSocket auto-response or binary sends; no
+`list` and SQL results are read whole; no WebSocket auto-response; no
 `blockConcurrencyWhile`, `getByName` or location hints; the storage fake has no SQL engine.
+
+## Streaming
+
+A route can answer piece by piece, pass on a fetched answer while it is still arriving, and a
+Durable Object can exchange raw bytes over its WebSockets. `examples/flow` does all three.
+
+```blood
+// Pieces. The answer starts at once; each write waits until the visitor has taken the last.
+fn ticks() -> artery.Response fails { artery.BindingError } {
+    artery.stream(content_type: "text/plain") { out =>
+        for i in 0..10u64 {
+            out.write("tick $i\n")?
+            out.pause(200)?
+        }
+    }?
+}
+
+// Server-sent events: whole events only, so nothing else can get between them.
+artery.events(.{}) { out => out.send(name: "token", data: word)? }?
+
+// A fetched body, read as it arrives..
+let answer: artery.Incoming = artery.Fetch.open(req)?    // status and headers are in, the body isn't
+while answer.next()? is .Some(piece) { out.write(piece)? }
+// ..or handed on: the shim joins the two bodies and the module is done.
+answer.pass_on()?
+```
+
+| Service | Operations | Test layer |
+|---|---|---|
+| `artery.Streams` | `open(status, headers, beat_ms) -> u64`, `write(stream, piece)`, `pause(stream, ms)`, `end(stream) -> Vec<u8>`; called through `artery.stream` and `artery.events` | `artery.Streams.Memory` + `artery.StreamsControl.pieces() / leave_after(n)` |
+| `artery.Fetch` | also `open(req) -> artery.Incoming`, `next(id) -> Option<Vec<u8>>`, `stop(id)`, `rest(id) -> Vec<u8>`; the last three called through `artery.Incoming` | `artery.Fetch.Fake` + `artery.FetchControl.reply_in_pieces(url, res, pieces)` / `.unread()` |
+
+Everything fails with `artery.BindingError`, because a route may declare one failure type. In a
+test a streamed route's Response holds the whole body, so `text_body()` reads it as ever.
+
+Refused when the program compiles: streaming from a layer that doesn't need `artery.Streams`;
+keeping or copying the writer beyond its block; a bare `write` into an event stream; reading an
+`artery.Incoming` after `pass_on`. Not refused: a route that streams and then answers with some
+other Response (Blood lets a result be dropped). The visitor has the stream by then, so the shim
+logs it.
+
+**Why the route pushes.** The alternative was a route that answers with a state, and a shim that
+asks for `next(state)` on whichever instance is free. Nothing would be held between pieces, but
+every loop becomes a state machine whose state goes to JSON and back for each piece, and an open
+fetch, which only JavaScript can hold, becomes a number in that state. Pushing is what the shim
+already does for every wait: the write suspends the Blood stack through JSPI, as a KV call does.
+Its cost is the held instance, and `pass_on` lets go of that before the first piece, as `serve`
+does for R2.
+
+What to know:
+
+- **An open stream holds one instance**, out of the pool until the route ends. Other requests take
+  another from the pool or make one; nothing waits in a queue. An instance starts with 1.1 MB of
+  memory, so by arithmetic an isolate's 128 MB is room for about 100 open streams, less with
+  large data in them. There is no cap in the shim. To forward an answer unchanged use `pass_on`, which holds no
+  instance.
+- **The visitor leaves.** The shim stops every fetch the route has open and wakes whatever it waits
+  on (`write`, `pause`, `next`), which fails with `artery.BindingError`; `?` ends the route and the
+  instance goes back. A route that catches that and carries on fails each time, and is cut off
+  after 1000 tries. workerd reports a closed connection only when something is written to it, so
+  while a route waits on a silent server an event stream sends a comment every 15 seconds
+  (`beat_ms`). A plain stream and `pass_on` find out at their next piece. A browser's `EventSource`
+  connects again by itself after a stream ends, unless the page closes it.
+- **A slow reader.** `write` returns when the visitor's side has asked for the piece, so one piece
+  waits at a time, and `next` isn't called meanwhile, so the fetched body waits in its socket.
+- **A failure after the first piece.** The status has gone. The visitor gets the pieces so far and
+  then a broken connection, never a clean end; the reason goes to the Worker's log. An event
+  stream that wants to say more catches the failure and sends an event.
+- **Lazy headers** still hold: the current request is a number kept per instance, and an open
+  stream keeps its instance to itself, so each reads its own request until its run ends. The shim
+  clears it then, not when the Response is returned.
+
+Checked under `artery dev` (2026-12-23, `node check.mjs` in `examples/flow`), with a stand-in for
+the other server that notes what it sent and when its connections closed:
+
+- Ten pieces 200 ms apart arrived at 8, 210, 412, 613, 815, 1016, 1217, 1418, 1619 and 1840 ms.
+- Ten such streams at once took 1.9 s each, every piece with its own request's header; `/hello`
+  meanwhile had a p50 of 24 ms, 22 alone (nearly all of it the dev server's).
+- Relayed, sent as events or passed on, each piece reached the visitor 0 to 4 ms after the other
+  server sent it.
+- A visitor who left during a relay or a `pass_on`: the other server's connection closed 0.3 s
+  later, with 5 of 50 pieces sent. With a silent server and a comment a second: 1.7 s later.
+- 100 MB to a reader taking 12.8 MB/s: the runtime's memory rose by 1 to 37 MB. With the reader
+  stopped, the other server had sent 13 to 14 MB (socket buffers) and stopped there.
+- Bytes 0 to 255 came back over a WebSocket as they were sent, and so did 1 MiB, an empty message
+  and 200 small ones in order.
+
+In local workerd without the dev server, 400 open streams added about 50 MB, `/hello` stayed at
+0.1 to 0.2 ms, and a 960-byte binary message went there and back in 0.08 ms. Ordinary routes, the
+bench app before and after in alternating rounds: `/hello` 6.5 and 6.7 µs of CPU in Node (6.3 when
+the old one was measured twice), `/page` 10.0 and 10.1, `/kv` 7.8 and 8.3 (8.0). Its wasm grew
+from 157,579 to 158,354 bytes, and the shim from 10.8 to 13.5 KB gzipped.
+
+**Not measured on Cloudflare:** when it reports that a visitor left, how it counts the memory of
+suspended instances, and `pass_on` through its proxies. Request bodies are still read whole.
 
 ## Tooling
 
@@ -521,6 +619,8 @@ artery_handle(ptr, len) ---------------->  artery_handle(req: [u8]) -> u32
 env.artery_req_header(handle, name) <--      req.header("content-type") (sync, no JSPI)
 env.artery_kv_get / _d1 / _fetch /  <----      Notes.get(..), Db.query(..), ..
   _r2_* (WebAssembly.Suspending)               (the Blood stack is suspended meanwhile)
+env.artery_stream_open / _write     <----    artery.stream(..) { out => out.write(..)? }
+  (open answers the visitor; the run goes on under ctx.waitUntil)
 env.artery_take                   <-----       copies the answer in
 env.artery_respond(status, headers, body) <-- artery.host.respond(res)
 new Response(...)
@@ -569,6 +669,7 @@ bin/artery.mjs  the CLI; template/ is what `artery new` copies
 tests/refusals/ compile-fail fixtures + check.sh
 examples/notes/ a KV app with tests (its worker/ entry is hand-written; run with js/dev.mjs)
 examples/chat/  chat rooms as Durable Objects (SQL, KV, alarms, WebSockets)
+examples/flow/  streamed answers, a fetched answer relayed or passed on, binary WebSockets; check.mjs
 examples/bench/ the deployed bench app, its JS twin, load.mjs and cpu.mjs
 site/           the project site, an Artery app (Worker `artery`); samples/ is the code it shows
 ```
@@ -709,8 +810,8 @@ roughly 30 seconds, then none; benchmarks should wait a minute after deploying.
    name gives `internal_error: direct seal encode`; `(r.1)(path)` gives `not_built_yet`;
    `.clone()` of a `get_view` result stays a view. Worth reporting upstream.
 7. **Data copies:** every value crosses as bytes into a fresh Blood buffer; fine for pages and
-   rows, worth revisiting for large bodies (streaming, R2).
-8. **Not done:** cron triggers, queues, streaming bodies, sessions; for Durable Objects see
+   rows, worth revisiting for large bodies (R2; `pass_on` already keeps them out).
+8. **Not done:** cron triggers, queues, streamed request bodies, sessions; for Durable Objects see
    "Limits now" in their section.
 
 ## Decisions for Matthew

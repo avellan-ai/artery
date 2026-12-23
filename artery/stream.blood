@@ -19,6 +19,10 @@
 /// does, with `artery.BindingError`), so `?` ends the route. When the route fails after the first
 /// piece, the visitor's connection breaks off rather than ending as if the answer were whole.
 ///
+/// The runtime notices that a visitor left only when something is sent to them. A plain stream
+/// that waits on a silent server therefore waits on; an event stream sends comments meanwhile, so
+/// prefer `artery.events` for anything that may go quiet, like a model's answer.
+///
 /// The route's layer names `artery.Streams` in its `needs`. On the Worker that is
 /// `artery.Streams.Live` (artery_host); in tests `artery.Streams.Memory`, which keeps the pieces
 /// and puts them together as the Response's body, so a test reads a streamed route like any other.
@@ -61,7 +65,7 @@ pub fn artery.Outgoing.write(out: artery.Outgoing, piece: [u8]) needs { artery.S
     artery.Streams.write(out.id, piece)?
 }
 
-/// Waits `ms` milliseconds, or fails as soon as the visitor leaves.
+/// Waits `ms` milliseconds. A visitor who leaves meanwhile is noticed at the next `write`.
 pub fn artery.Outgoing.pause(out: artery.Outgoing, ms: u64) needs { artery.Streams } fails { artery.BindingError } {
     artery.Streams.pause(out.id, ms)?
 }
@@ -86,7 +90,8 @@ pub fn artery.Events.send(out: artery.Events, event: artery.Event) needs { arter
     artery.Streams.write(out.id, event.encode())?
 }
 
-/// Waits `ms` milliseconds, or fails as soon as the visitor leaves.
+/// Waits `ms` milliseconds, or fails when the visitor leaves (noticed at the next comment, see
+/// `beat_ms`).
 pub fn artery.Events.pause(out: artery.Events, ms: u64) needs { artery.Streams } fails { artery.BindingError } {
     artery.Streams.pause(out.id, ms)?
 }

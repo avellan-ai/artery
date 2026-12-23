@@ -541,7 +541,10 @@ What to know:
   instance goes back. A route that catches that and carries on fails each time, and is cut off
   after 1000 tries. workerd reports a closed connection only when something is written to it, so
   while a route waits on a silent server an event stream sends a comment every 15 seconds
-  (`beat_ms`). A plain stream and `pass_on` find out at their next piece. A browser's `EventSource`
+  (`beat_ms`): that long at most until the fetch stops. A plain stream and `pass_on` find out at
+  their next piece, so if the other server never speaks again its connection stays open until it
+  closes it, and a plain stream holds its instance as long. Use `artery.events` for a model's
+  answer. Under `artery dev` it takes one piece or comment more than in bare workerd. A browser's `EventSource`
   connects again by itself after a stream ends, unless the page closes it.
 - **A slow reader.** `write` returns when the visitor's side has asked for the piece, so one piece
   waits at a time, and `next` isn't called meanwhile, so the fetched body waits in its socket.
@@ -561,7 +564,9 @@ the other server that notes what it sent and when its connections closed:
 - Relayed, sent as events or passed on, each piece reached the visitor 0 to 4 ms after the other
   server sent it.
 - A visitor who left during a relay or a `pass_on`: the other server's connection closed 0.3 s
-  later, with 5 of 50 pieces sent. With a silent server and a comment a second: 1.7 s later.
+  later, with 5 of 50 pieces sent. With a silent server and a comment a second: 1.7 s later. In
+  bare workerd both stopped at the first piece or comment after the visitor left. With a silent
+  server and no comments (a plain stream, `pass_on`) the connection was still open 8 s later.
 - 100 MB to a reader taking 12.8 MB/s: the runtime's memory rose by 1 to 37 MB. With the reader
   stopped, the other server had sent 13 to 14 MB (socket buffers) and stopped there.
 - Bytes 0 to 255 came back over a WebSocket as they were sent, and so did 1 MiB, an empty message
@@ -571,7 +576,8 @@ In local workerd without the dev server, 400 open streams added about 50 MB, `/h
 0.1 to 0.2 ms, and a 960-byte binary message went there and back in 0.08 ms. Ordinary routes, the
 bench app before and after in alternating rounds: `/hello` 6.5 and 6.7 µs of CPU in Node (6.3 when
 the old one was measured twice), `/page` 10.0 and 10.1, `/kv` 7.8 and 8.3 (8.0). Its wasm grew
-from 157,579 to 158,354 bytes, and the shim from 10.8 to 13.5 KB gzipped.
+from 157,579 to 158,354 bytes, and the shim, which every app gets, from 38,470
+to 47,775 (10.8 to 13.5 KB gzipped).
 
 **Not measured on Cloudflare:** when it reports that a visitor left, how it counts the memory of
 suspended instances, and `pass_on` through its proxies. Request bodies are still read whole.

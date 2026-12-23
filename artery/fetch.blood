@@ -52,8 +52,9 @@ pub fn artery.Incoming.stop(move r: artery.Incoming) needs { artery.Fetch } {
 }
 
 /// The route's answer: this status, these headers and what is left of the body, straight from
-/// there to the visitor. The route is done meanwhile, so nothing is held for it. Headers may still
-/// be changed on the Response.
+/// there to the visitor. The route is done meanwhile, so no instance is held for it. Headers may
+/// still be changed on the Response. A visitor who leaves is noticed at the next piece, so a server
+/// that goes silent keeps its connection until it speaks or closes.
 pub fn artery.Incoming.pass_on(move r: artery.Incoming) -> artery.Response needs { artery.Fetch } fails { artery.BindingError } {
     let left: Vec<u8> = artery.Fetch.rest(r.id)?
     artery.Response { status: r.status, headers: r.headers.clone(), body: std.bytes.Bytes.from_vec(left), source: artery.BodySource { id: r.id } }
